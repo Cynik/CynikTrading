@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PoE Trade Helper",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Bookmark folders, saved trade listings, fuzzy stat search and chaos/divine conversion for the Path of Exile trade site.",
 
   "action": {
@@ -49,9 +49,15 @@
     }
   ],
 
-  "permissions": ["storage", "activeTab"],
+  "permissions": ["storage", "activeTab", "webRequest"],
 
-  "host_permissions": ["https://poe.ninja/*"],
+  "host_permissions": [
+    "https://poe.ninja/*",
+    "https://www.pathofexile.com/api/trade/*",
+    "https://www.pathofexile.com/api/trade2/*",
+    "https://pathofexile.com/api/trade/*",
+    "https://pathofexile.com/api/trade2/*"
+  ],
 
   "web_accessible_resources": [
     {

@@ -21,7 +21,8 @@ PH.panel = (() => {
   let root = null;
   let bodyEl = null;
   let ratePill = null;
-  let rateLines = ["No trade-API calls made yet this session.", 'Use "Search this exact item" to check.'];
+  const NO_RATE_DATA = ["No trade searches seen yet.", "Run a search to see your rate-limit budget."];
+  let rateLines = NO_RATE_DATA;
   let currentTab = "bookmarks";
   const renderers = {}; // tab id -> function(container)
 
@@ -175,9 +176,7 @@ PH.panel = (() => {
      lines it starts with instead of going blank. */
   function setRateLimit(status) {
     if (!ratePill) return;
-    rateLines = status?.lines?.length
-      ? status.lines
-      : ["No trade-API calls made yet this session.", 'Use "Search this exact item" to check.'];
+    rateLines = status?.lines?.length ? status.lines : NO_RATE_DATA;
     ratePill.classList.toggle("ph-ratelimit-hot", Boolean(status?.hot));
   }
 

@@ -62,14 +62,7 @@ async function activeGame() {
   }
 }
 
-/* For PoE2, Exalted Orb takes the role Chaos Orb plays in PoE1's own
-   divine<->"small unit" pairing (see poe2-exalt-replaces-chaos-in-hierarchy
-   — Exalted, not Chaos, is PoE2's actual common bulk currency). res.data
-   is the full rate object GET_CURRENCY_RATE returns, which already
-   carries chaosValueByName (built in service-worker.js's
-   fetchCurrencyRates) for exactly this — no separate fetch needed. Falls
-   back to chaos if that rate hasn't loaded yet, same as everywhere else
-   this substitution is made. */
+/* Chaos Orb is the divine<->"small unit" pairing for both games. */
 async function showRate() {
   try {
     const game = await activeGame();
@@ -78,11 +71,8 @@ async function showRate() {
       rateEl.textContent = "Exchange rate unavailable";
       return;
     }
-    const { divineInChaos, chaosValueByName, league } = res.data;
-    const exaltedInChaos = game === "poe2" ? chaosValueByName?.["Exalted Orb"] : null;
-    rateEl.textContent = exaltedInChaos
-      ? `1 divine ≈ ${(divineInChaos / exaltedInChaos).toFixed(1)} exalted · ${league}`
-      : `1 divine ≈ ${divineInChaos.toFixed(1)} chaos · ${league}`;
+    const { divineInChaos, league } = res.data;
+    rateEl.textContent = `1 divine ≈ ${divineInChaos.toFixed(1)} chaos · ${league}`;
   } catch {
     rateEl.textContent = "Exchange rate unavailable";
   }

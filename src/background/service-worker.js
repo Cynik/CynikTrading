@@ -407,4 +407,96 @@ browserAPI.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
+/* -------------------------------------------------------------------------
+   Trade-API rate-limit readings, for the panel's "Rate Limit Info" pill.
+
+   Read-only: this only looks at the response headers of trade searches and
+   listing fetches the user's own browsing already made (the trade site's
+   own Search button, results loading, opening a saved search). It never
+   sends, blocks, delays or alters a request, and does nothing between them.
+   The host permissions in the manifest limit it to the trade API paths.
+
+   GGG reports each budget on every response:
+     x-rate-limit-policy: trade-search-request-limit
+     x-rate-limit-rules: Account,Ip
+     x-rate-limit-ip: 8:10:60,15:60:120          "max:period(s):timeout(s)"
+     x-rate-limit-ip-state: 3:10:0,4:60:0        "count:period(s):timeout-if-blocked(s)"
+
+   The parsed reading goes to storage (tradeRateState), which the pill
+   listens to, and a "blocked until" time goes to the matching cooldown
+   key, which the extension's own trade calls (PH.saved.searchTrade)
+   respect before sending anything.
+   ------------------------------------------------------------------------- */
+
+const TRADE_API_PATH = /^\/api\/trade2?\/(search|fetch)\//;
+
+function parseRateLimitHeaders(responseHeaders) {
+  const headers = new Map(responseHeaders.map(({ name, value }) => [name.toLowerCase(), value ?? ""]));
+  const rules = headers.get("x-rate-limit-rules");
+  if (!rules) return null;
+
+  const entries = [];
+  for (const rule of rules.split(",").map((r) => r.trim().toLowerCase())) {
+    const limits = headers.get(`x-rate-limit-${rule}`)?.split(",") ?? [];
+    const states = headers.get(`x-rate-limit-${rule}-state`)?.split(",") ?? [];
+    for (let i = 0; i < limits.length && i < states.length; i++) {
+      const [maxCount, period, timeout] = limits[i].split(":").map(Number);
+      const [currentCount, , currentTimeout] = states[i].split(":").map(Number);
+      entries.push({ rule, maxCount, period, timeout, currentCount, currentTimeout });
+    }
+  }
+  return { policy: headers.get("x-rate-limit-policy") ?? "", entries };
+}
+
+/* Same rule as PH.saved's rateLimitCooldown: blocked if GGG says so, or one
+   request short of any window's cap (the results page's own follow-up
+   request would otherwise be the one that tips it over). */
+function blockedUntilFor({ entries }, now) {
+  let latest = null;
+  for (const { maxCount, period, timeout, currentCount, currentTimeout } of entries) {
+    const blockedFor = currentTimeout > 0 ? currentTimeout : currentCount >= maxCount - 1 ? (timeout || period) : 0;
+    if (blockedFor <= 0) continue;
+    const until = now + blockedFor * 1000;
+    if (!latest || until > latest) latest = until;
+  }
+  return latest;
+}
+
+/* Writes are chained so a search and its results' fetch landing together
+   can't overwrite each other's half of tradeRateState. */
+let rateWrites = Promise.resolve();
+function recordRateLimit(endpoint, reading) {
+  rateWrites = rateWrites.then(() => writeRateLimit(endpoint, reading), () => writeRateLimit(endpoint, reading));
+  return rateWrites;
+}
+
+async function writeRateLimit(endpoint, reading) {
+  const now = Date.now();
+  const { tradeRateState } = await browserAPI.storage.local.get("tradeRateState");
+  const update = {
+    tradeRateState: { ...tradeRateState, [endpoint]: { ...reading, recordedAt: now } },
+  };
+  const blockedUntil = blockedUntilFor(reading, now);
+  if (blockedUntil) update[endpoint === "search" ? "tradeSearchCooldown" : "tradeFetchCooldown"] = blockedUntil;
+  await browserAPI.storage.local.set(update);
+}
+
+browserAPI.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    const match = TRADE_API_PATH.exec(new URL(details.url).pathname);
+    if (!match) return;
+    const reading = parseRateLimitHeaders(details.responseHeaders ?? []);
+    if (reading) recordRateLimit(match[1], reading).catch((err) => LOG("rate-limit record failed:", err));
+  },
+  {
+    urls: [
+      "https://www.pathofexile.com/api/trade/*",
+      "https://www.pathofexile.com/api/trade2/*",
+      "https://pathofexile.com/api/trade/*",
+      "https://pathofexile.com/api/trade2/*",
+    ],
+  },
+  ["responseHeaders"]
+);
+
 LOG("service worker started");

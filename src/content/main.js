@@ -9,39 +9,103 @@
 const LOG = (...args) => console.log("[PoE Helper]", ...args);
 
 /* -------------------------------------------------------------------------
-   FEATURE — Type "~" for me automatically in stat filter boxes
+   FEATURE — Type "~" for me automatically in stat filter and item boxes
    -------------------------------------------------------------------------
-   A leading "~" makes the stat filter's text search fuzzy: the words match
-   anywhere in the mod, in any order. So "~life regen" finds "Regenerate #
-   Life per second", which plain "life regen" misses.
+   A leading "~" makes the trade site's text search fuzzy: the words match
+   anywhere, in any order. So "~life regen" finds "Regenerate # Life per
+   second", and "~fury greaves" finds "Birth of Fury Stone Greaves", where
+   the plain text finds nothing.
 
-   Fuzzy is what you want almost every time, so we type it for you. The only
-   rule is we never touch a box that already has something in it (so never
-   "~~life", and pasting still works) — we always refill an EMPTY box on
-   focus, even one you deleted the "~" from a moment ago. The popup toggle is
-   the only way to turn this off. */
+   Fuzzy is what you want almost every time, so we type it for you, and keep
+   it there: a stat box always starts with "~" (a re-opened stat keeps its
+   text behind it), and clearing or editing the text puts it straight back.
+   The item-name box gets it in front of any text it holds, but an empty
+   one is left empty. Never doubled up ("~~life"). The popup toggle is the
+   only way to turn this off. */
 
 const STAT_FILTER_INPUT = 'input.multiselect__input, .filter-select input[type="text"]';
 const TILDE = "~";
-const TILDE_MARK = "ph-tilde";
 
 let tildeEnabled = true;
 
-function wireTildePrefix(input) {
-  if (input.hasAttribute(TILDE_MARK)) return;
-  input.setAttribute(TILDE_MARK, "");
-
-  input.addEventListener("focus", () => {
-    if (!tildeEnabled) return;
-    if (input.value !== "") return;
-
-    input.value = TILDE;
-    /* Setting .value doesn't tell the trade site's own code anything changed,
-       so the dropdown won't re-filter unless we fire the event it listens for. */
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.setSelectionRange(input.value.length, input.value.length);
-  });
+/* The "~" goes on the stat-filter boxes and the item-name box. The other
+   multiselects (category, rarity, …) are left alone: a "~" there would wipe
+   the selection. */
+function boxKind(input) {
+  if (!input.matches(STAT_FILTER_INPUT)) return null;
+  if (input.closest(".search-left")) return "item";
+  const groupText = input.closest(".filter-group")?.textContent.trim() ?? "";
+  if (/^(Type|Equipment|Requirements|Endgame|Miscellaneous|Trade) Filters/.test(groupText)) return null;
+  return "stat";
 }
+
+/* Clicking an already-picked stat swaps its label for a brand-new, empty
+   search box. Remember the label so the box can be seeded with it. */
+let pickedStat = null;
+document.addEventListener(
+  "mousedown",
+  (event) => {
+    const title = event.target.closest?.(".filter-title-clickable");
+    const label = title?.querySelector("span:not(.sep)")?.textContent.trim();
+    pickedStat = label ? { label, at: Date.now() } : null;
+  },
+  true
+);
+
+function writeValue(input, value) {
+  input.value = value;
+  /* Setting .value doesn't tell the trade site's own code anything changed,
+     so the dropdown won't re-filter unless we fire the event it listens for. */
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+function fillTilde(input, kind) {
+  if (!tildeEnabled || input.value.startsWith(TILDE)) return;
+
+  if (kind === "item") {
+    /* Only ever prefix text that's already there — seeding an empty item box
+       would make it look like the picked item was deleted. */
+    if (input.value) writeValue(input, TILDE + input.value);
+    return;
+  }
+
+  const seed = input.value === "" && pickedStat && Date.now() - pickedStat.at < 1500 ? pickedStat.label : "";
+  writeValue(input, TILDE + (input.value || seed));
+}
+
+/* Listening on the document (not on each input) matters: re-opening a picked
+   stat creates a new input and focuses it immediately, before any scan could
+   have attached a listener to it. The site also resets the box's text as it
+   opens, which can land after the focus, so re-check briefly while the box is
+   still the active element. */
+document.addEventListener("focusin", (event) => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const kind = boxKind(input);
+  if (!kind) return;
+  fillTilde(input, kind);
+  for (const delay of [0, 60, 200]) {
+    setTimeout(() => {
+      if (document.activeElement === input) fillTilde(input, kind);
+    }, delay);
+  }
+});
+
+/* Keep the "~" in place while typing: clearing a stat box or editing its text
+   puts it straight back in front of whatever is there. */
+document.addEventListener("input", (event) => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || !tildeEnabled) return;
+  const kind = boxKind(input);
+  if (!kind || input.value.startsWith(TILDE)) return;
+  if (kind === "item" && !input.value) return;
+
+  const caret = input.selectionStart ?? input.value.length;
+  input.value = TILDE + input.value;
+  input.setSelectionRange(caret + 1, caret + 1);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
 
 /* -------------------------------------------------------------------------
    Watching the page
@@ -55,7 +119,6 @@ function scan() {
      #trade's real content renders in slightly after document_idle fired,
      since boot() otherwise only ever tries mounting once. */
   PH.panel.mount();
-  PH.ui.tradeRoot().querySelectorAll(`${STAT_FILTER_INPUT}:not([${TILDE_MARK}])`).forEach(wireTildePrefix);
   PH.prices.annotate();
   PH.prices.sortResultsByPrice();
   PH.saved.enhanceRows();

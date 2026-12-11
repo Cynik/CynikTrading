@@ -16,12 +16,27 @@ in-page panel.
   you straight back to real results for that item and its rolled mods
   (PoE1 only for now), and records the price if it's changed since you
   saved it — hover the price to see its history.
-- **Auto-`~`** — stat filter boxes start with `~` already typed, making the mod
-  search fuzzy by default. Delete it for an exact search.
+- **Auto-`~`** — stat filter boxes and the item search box get a leading `~`,
+  making the search fuzzy by default (`~fury greaves` finds "Birth of Fury
+  Stone Greaves"). It stays in place as you edit; turn it off in the popup
+  for exact searches.
 - **Currency conversion** — the other currency's value, next to each listed
   price: chaos ↔ divine on PoE1, exalt ↔ divine on PoE2.
+- **Rate-limit info** — the panel header shows how much of the trade site's
+  request budget you've used, straight from the site's own rate-limit
+  headers.
 
 Extension only runs on the official Path of Exile 1 and 2 trade websites.
+
+## Permissions
+
+- **storage** — saves your bookmarks, saved listings and settings locally.
+- **activeTab** — interacts with the trade page you have open.
+- **webRequest** and access to `pathofexile.com/api/trade*` — reads the
+  rate-limit headers on responses to trade searches you run, to show your
+  remaining request budget. Read-only: it never sends, blocks or changes a
+  request.
+- Access to `poe.ninja` — fetches currency rates and item prices.
 
 ## Install
 

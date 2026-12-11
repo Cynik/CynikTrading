@@ -43,7 +43,13 @@ const chrome = {
   runtime: {
     onMessage: { addListener: () => {} }, // service-worker.js registers two of these at load time
   },
+  /* service-worker.js registers its rate-limit header listener at load time;
+     captured here so the test can feed it fake responses. */
+  webRequest: {
+    onHeadersReceived: { addListener: (fn) => { headersListener = fn; } },
+  },
 };
+let headersListener = null;
 
 /* Keyed by a substring of the requested URL -> the JSON body to hand back
    (or a function(url) returning it, for a scenario that needs to branch on
@@ -437,6 +443,45 @@ const poe2Index = await sandbox.getItemPriceIndex("poe2");
 check("poe2 index resolves its own current league", poe2Index.league === "Runes of Aldur");
 check("poe2 index converts the one mocked category's primaryValue to chaos", poe2Index.items.find((i) => i.name === "Quill Rain")?.chaosValue === 3 * 11.3);
 check("poe2 index cached under its own key, separate from poe1's", "itemPrices_poe2" in store && !("itemPrices_poe1" in store));
+
+console.log("\n== rate-limit headers (service worker) ==");
+const searchHeaders = [
+  { name: "X-Rate-Limit-Policy", value: "trade-search-request-limit" },
+  { name: "X-Rate-Limit-Rules", value: "Ip,Account" },
+  { name: "X-Rate-Limit-Ip", value: "3:5:60,8:10:120" },
+  { name: "X-Rate-Limit-Ip-State", value: "1:5:0,7:10:0" },
+  { name: "X-Rate-Limit-Account", value: "15:60:300" },
+  { name: "X-Rate-Limit-Account-State", value: "2:60:0" },
+];
+const rateReading = sandbox.parseRateLimitHeaders(searchHeaders);
+check("parses policy and every rule's windows, case-insensitively",
+  rateReading.policy === "trade-search-request-limit" && rateReading.entries.length === 3, JSON.stringify(rateReading));
+check("pairs each window's max with its current count",
+  rateReading.entries[1].maxCount === 8 && rateReading.entries[1].currentCount === 7 && rateReading.entries[1].period === 10);
+check("no rate-limit headers -> null", sandbox.parseRateLimitHeaders([{ name: "content-type", value: "json" }]) === null);
+check("one short of a cap counts as blocked", sandbox.blockedUntilFor(rateReading, 1000) === 1000 + 120 * 1000);
+check("comfortably under every cap is not blocked",
+  sandbox.blockedUntilFor(sandbox.parseRateLimitHeaders(searchHeaders.map((h) =>
+    h.name === "X-Rate-Limit-Ip-State" ? { ...h, value: "0:5:0,1:10:0" } : h)), 1000) === null);
+
+store = {};
+headersListener({ url: "https://www.pathofexile.com/api/trade2/search/poe2/Standard", responseHeaders: searchHeaders });
+headersListener({
+  url: "https://www.pathofexile.com/api/trade2/fetch/abc,def?query=xyz",
+  responseHeaders: [
+    { name: "x-rate-limit-policy", value: "trade-fetch-request-limit" },
+    { name: "x-rate-limit-rules", value: "Ip" },
+    { name: "x-rate-limit-ip", value: "12:4:10" },
+    { name: "x-rate-limit-ip-state", value: "1:4:0" },
+  ],
+});
+headersListener({ url: "https://www.pathofexile.com/api/trade2/data/stats", responseHeaders: searchHeaders });
+await new Promise((r) => setTimeout(r, 20));
+check("search and fetch readings both land, neither overwrites the other",
+  store.tradeRateState?.search?.policy === "trade-search-request-limit" &&
+  store.tradeRateState?.fetch?.policy === "trade-fetch-request-limit", JSON.stringify(store.tradeRateState));
+check("a near-cap search reading sets the search cooldown", typeof store.tradeSearchCooldown === "number");
+check("a fetch reading under its cap leaves the fetch cooldown alone", !("tradeFetchCooldown" in store));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

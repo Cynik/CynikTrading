@@ -42,7 +42,14 @@ PH.prices = (() => {
     const settings = await PH.store.getSettings();
     enabled = settings.showPriceConversion !== false;
     sortEnabled = settings.sortByTruePrice !== false;
-    if (enabled || sortEnabled) await loadRate();
+    /* Loaded unconditionally, not just when enabled/sortEnabled — cheapestOnPage/
+       cheapestRowOnPage (bookmarks/saved-listing price-history capture) need
+       `rate` for chaosEquivalentOf regardless of whether the cosmetic "≈ Div"
+       badges or true-price sorting are turned on. Gating this on those two
+       display toggles meant turning both off silently stopped every bookmarked
+       search's price history from ever advancing again, with nothing telling
+       the user why. */
+    await loadRate();
   }
 
   async function loadRate() {
@@ -86,7 +93,9 @@ PH.prices = (() => {
      itself uses to decide whether its own cached rate needs refetching. */
   const RATE_REFRESH_MS = 15 * 60 * 1000;
   function refreshRateIfStale() {
-    if (!enabled && !sortEnabled) return;
+    /* No enabled/sortEnabled gate here, same reasoning as init() above —
+       price-history capture depends on `rate` staying fresh even with both
+       display toggles off. */
     if (rate && Date.now() - rate.fetchedAt < RATE_REFRESH_MS) return;
     loadRate();
   }
@@ -123,7 +132,7 @@ PH.prices = (() => {
        more text — annotate() appends it INSIDE this same priceEl, and on
        any re-read after that (every later cheapestOnPage/cheapestRowOnPage
        call, not just annotate()'s own one-time pass over a row) its own
-       "≈ ... div"/"≈ < 0.1 div"/"≈ ...c" text would otherwise get picked
+       "≈ ... Div"/"≈ < 0.1 Div"/"≈ ...c" text would otherwise get picked
        up by the checks below as if it were the row's real currency
        indicator. Caught live: once annotate() had run, every row on the
        page — regardless of what it was actually priced in — read back as
@@ -180,33 +189,23 @@ PH.prices = (() => {
     return amount != null && currency ? { amount, currency, icon } : null;
   }
 
-  /* For PoE2, Exalted Orb takes the role Chaos Orb plays in PoE1's own
-     divine<->"small unit" display pairing — PoE2's actual common bulk
-     currency is Exalted, not Chaos (Chaos sits at an odd middle tier
-     there, worth dozens of Exalted apiece per poe.ninja's own live rates —
-     see fetchCurrencyRates in service-worker.js), so a PoE1-style "Xc"
-     reading doesn't map to how PoE2 players actually think about value.
-     `version` is the page/folder's own "1"/"2" — not the currency actually
-     read off a row, which annotate() below still branches on separately.
-     Falls back to plain chaos if PoE2's Exalted Orb rate hasn't loaded yet,
-     same "show an approximation rather than nothing" reasoning used
-     elsewhere in this file. */
-  function smallUnitAmount(chaosEquivalent, version) {
-    if (version === "2") {
-      const exaltedInChaos = rate?.chaosValueByName?.["Exalted Orb"];
-      if (exaltedInChaos) {
-        return `${Math.round(chaosEquivalent / exaltedInChaos)} ${PH.ui.abbreviateCurrency("Exalted Orb")}`;
-      }
-    }
+  /* Chaos Orb is the divine<->"small unit" display pairing for both games —
+     `version` is kept as a parameter (the page/folder's own "1"/"2") since
+     every call site already threads it through, but it's currently unused
+     here; PoE2 briefly showed Exalted Orb in this role instead, on the
+     premise that Exalted was PoE2's actual common bulk currency, but that
+     read as far less intuitive in practice (e.g. "≈ 67671 ex" for a
+     274-divine price) than just matching PoE1's chaos pairing. */
+  function smallUnitAmount(chaosEquivalent, _version) {
     return `${Math.round(chaosEquivalent)}c`;
   }
 
   /* A divine amount, shown at whatever precision it actually needs — 1
      decimal by default, 2 only when the value genuinely has one (never 0,
      never a bare integer with no decimal at all, so this still lines up
-     with the existing "16.0 div" look everywhere it doesn't need the extra
+     with the existing "16.0 Div" look everywhere it doesn't need the extra
      digit). A real report caught the gap this closes: Total Cost history
-     rows showed the same "16.0 div" for two entries that actually differed
+     rows showed the same "16.0 Div" for two entries that actually differed
      by a real ~12 chaos (well under a tenth of a divine at typical
      exchange rates), silently hiding a genuine price change from a table
      whose whole purpose is showing exactly that. */
@@ -214,18 +213,18 @@ PH.prices = (() => {
     const oneDecimal = Math.round(divineValue * 10) / 10;
     const twoDecimal = Math.round(divineValue * 100) / 100;
     const text = Math.abs(twoDecimal - oneDecimal) < 0.005 ? oneDecimal.toFixed(1) : twoDecimal.toFixed(2);
-    return `${text} div`;
+    return `${text} Div`;
   }
 
   function annotate() {
     if (!enabled || !rate) return;
     const version = PH.location.current().version;
-    /* Whichever currency plays the "small unit" role for this game — a row
-       already priced in it converts up to divine (or gets skipped as too
-       small to bother); a row priced in anything else, including Chaos
-       Orb itself on a PoE2 page, goes through the generic branch below and
-       gets whichever of divine/small-unit its own value calls for. */
-    const smallCurrency = version === "2" ? "Exalted Orb" : "chaos";
+    /* Chaos Orb is the "small unit" role for both games — a row already
+       priced in it converts up to divine (or gets skipped as too small to
+       bother); a row priced in anything else goes through the generic
+       branch below and gets whichever of divine/small-unit its own value
+       calls for. */
+    const smallCurrency = "chaos";
 
     for (const row of PH.ui.tradeRoot().querySelectorAll(`${ROW}:not([${MARK}])`)) {
       row.setAttribute(MARK, "");
@@ -252,18 +251,12 @@ PH.prices = (() => {
       if (currency === "divine") {
         text = `≈ ${smallUnitAmount(amount * rate.divineInChaos, version)}`;
       } else if (currency === smallCurrency) {
-        /* Unlike "chaos" (always resolvable, chaosEquivalentOf's first
-           branch just returns amount as-is), "Exalted Orb" needs
-           chaosValueByName to have loaded — null here would otherwise
-           silently become NaN < 0.1 (false), showing "≈ NaN div". */
-        const smallEquivalent = chaosEquivalentOf(amount, currency);
-        if (smallEquivalent == null) continue;
-        const inDivine = smallEquivalent / rate.divineInChaos;
+        const inDivine = amount / rate.divineInChaos;
         /* Below a tenth of a divine, showing a precise number (e.g. "≈ 0.00
-           div") reads as more precision than it has — per the developer's
+           Div") reads as more precision than it has — per the developer's
            explicit ask, show the floor itself instead of suppressing the
            badge entirely, so a row still gets *some* conversion shown. */
-        text = inDivine < 0.1 ? "≈ < 0.1 div" : `≈ ${inDivine.toFixed(2)} div`;
+        text = inDivine < 0.1 ? "≈ < 0.1 Div" : `≈ ${inDivine.toFixed(2)} Div`;
       } else {
         const chaosEquivalent = chaosEquivalentOf(amount, currency);
         if (chaosEquivalent == null) continue;
@@ -271,7 +264,7 @@ PH.prices = (() => {
         /* Same divine-once-it's-worth-1+ threshold formatNinjaValue in
            bookmarks.js uses, so this badge shows the same unit poe.ninja
            itself would for a value of this size. */
-        text = inDivine >= 1 ? `≈ ${inDivine.toFixed(2)} div` : `≈ ${smallUnitAmount(chaosEquivalent, version)}`;
+        text = inDivine >= 1 ? `≈ ${inDivine.toFixed(2)} Div` : `≈ ${smallUnitAmount(chaosEquivalent, version)}`;
       }
 
       priceEl.append(
@@ -499,8 +492,8 @@ PH.prices = (() => {
     chaosEquivalentOf,
     /* Exported so bookmarks.js's formatChaosOrDivine/formatChaosDelta (Total
        Cost and price-history diffs) and saved.js's own diff formatter share
-       the same PoE2-uses-Exalted-not-Chaos substitution this file's own
-       annotate() uses, rather than three drifting copies of it. */
+       the same chaos-as-small-unit formatting this file's own annotate()
+       uses, rather than three drifting copies of it. */
     smallUnitAmount,
     /* Same sharing reasoning as smallUnitAmount above, for the divine side
        of those same three call sites (plus formatNinjaValue). */

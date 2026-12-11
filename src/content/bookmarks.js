@@ -468,12 +468,7 @@ PH.bookmarks = (() => {
     }
 
     const link = url
-      /* onclick doesn't preventDefault — the link still navigates normally.
-         It only records that this click happened (see
-         PH.store.recordTradeLinkClick), since this tab has no way to read
-         a real rate-limit reading back from whatever request(s) that
-         navigation triggers on GGG's side. */
-      ? el("a", { class: "ph-trade-link", href: url, onclick: () => PH.store.recordTradeLinkClick() },
+      ? el("a", { class: "ph-trade-link", href: url },
           /* title: trade.title — .ph-trade-title's own CSS truncates a long
              one with an ellipsis (panel.css), so this is the only way to
              read the rest of it without opening the trade itself. Routes
@@ -506,7 +501,6 @@ PH.bookmarks = (() => {
         { label: "Copy URL", onClick: () => copyText(url, "URL copied") },
         trade.location.type === "search" && url
           ? { label: "Open live search", onClick: () => {
-              PH.store.recordTradeLinkClick();
               window.open(PH.location.buildUrl(trade.location, league, { live: true }), "_blank");
             } }
           : null,
@@ -633,7 +627,7 @@ PH.bookmarks = (() => {
 
     return button(canSave ? "＋ Register current trade" : "Run a search to save it", {
       class: `ph-btn ph-register ${canSave ? "" : "ph-btn-disabled"}`.trim(),
-      title: canSave ? `${page.type} · ${PH.location.displayLeague(page.league)} · ${page.slug}` : "Open a trade search first",
+      title: canSave ? "" : "Open a trade search first",
       onClick: () => {
         if (!canSave) {
           toast("Run a search first — there's no search URL to save yet.", { error: true });
@@ -678,14 +672,17 @@ PH.bookmarks = (() => {
       return;
     }
     const cheapest = snapshotCheapest();
+    /* Repointing is almost always "the trade site gave this search a new ID
+       after a re-search," not "this is now tracking a different item" — the
+       old history is still the same conceptual thing, so it's carried
+       forward (via pushTradePrice's own dedup/cap) rather than discarded.
+       A real report: replacing it outright silently erased a trade's whole
+       tracked history the moment the user resynced a drifted search. */
     const saved = await PH.store.saveTrade(folder.id, {
       id: trade.id,
       location: { ...trade.location, version: page.version, type: page.type, slug: page.slug },
-      /* The old history belonged to whatever search this used to point at —
-         meaningless once the trade points somewhere else, so it's replaced
-         rather than appended to. */
-      priceHistory: cheapest ? [cheapest] : [],
     });
+    if (saved && cheapest) await PH.store.pushTradePrice(folder.id, trade.id, cheapest);
     toast(saved ? `“${trade.title}” now points at this search` : "That trade no longer exists.", { error: !saved });
     PH.panel.refresh();
   }
@@ -712,9 +709,36 @@ PH.bookmarks = (() => {
       if ((folder.version ?? "1") !== page.version) continue;
       const trades = await PH.store.getTrades(folder.id);
       for (const trade of trades) {
-        if (trade.location.type !== page.type || trade.location.slug !== page.slug) continue;
-        await PH.store.pushTradePrice(folder.id, trade.id, cheapest);
-        matched = true;
+        if (trade.location.type !== page.type) continue;
+        /* A trade pinned to one league (trade.location.league set) must stay
+           there — the decoded query below has no league in it at all (two
+           identical searches in different leagues decode identically), so
+           without this an unrelated league's price could get merged into a
+           pinned trade's history. An unpinned trade has no such guard by
+           design (see resolveLeague above: it's meant to follow you across
+           leagues), and exact-slug matches never needed this — a real
+           opaque/GGG-issued slug is already league-specific by construction. */
+        if (trade.location.league && trade.location.league !== page.league) continue;
+
+        if (trade.location.slug === page.slug) {
+          await PH.store.pushTradePrice(folder.id, trade.id, cheapest);
+          matched = true;
+          continue;
+        }
+
+        /* No exact match — the trade site mints a fresh slug on every
+           re-search, so a stale string doesn't mean a different search.
+           PH.location.searchQueriesMatch decodes both (PoE2 "search" slugs
+           only; anything else just fails to decode and this stays false)
+           and compares the actual filters. A real match here also
+           self-heals the stored slug, so the next re-search still finds
+           this trade instead of needing "Point at the search I'm on now"
+           run by hand every time. */
+        if (await PH.location.searchQueriesMatch(trade.location.slug, page.slug)) {
+          await PH.store.saveTrade(folder.id, { id: trade.id, location: { ...trade.location, slug: page.slug } });
+          await PH.store.pushTradePrice(folder.id, trade.id, cheapest);
+          matched = true;
+        }
       }
     }
     if (matched) PH.panel.refresh();
@@ -737,31 +761,19 @@ PH.bookmarks = (() => {
      overpriced/joke listing, or a cheap listing of an otherwise-pricey
      item): a real report showed a ~22-chaos item's own listing at 22
      divine, and the avg badge dutifully converted poe.ninja's real 22.0
-     chaos value into "0.1 div" to match — technically consistent math,
+     chaos value into "0.1 Div" to match — technically consistent math,
      but a number poe.ninja itself never shows for that item, since it
      always presents this one in chaos. Matching poe.ninja's own natural
      unit instead means this can never show a value that doesn't match
      what clicking through to poe.ninja itself would show.
 
-     PoE2 is the one deliberate exception, per the developer's explicit
-     ask: below the divine threshold, PoE2 shows Exalted Orbs instead of
-     chaos, since Exalted (not Chaos) is PoE2's actual common bulk
-     currency — Chaos sits at an awkward middle tier there (worth dozens
-     of Exalted apiece, see fetchCurrencyRates in service-worker.js), so a
-     "3c" reading doesn't map to how PoE2 players actually think about
-     value the way it does in PoE1. Needs the live exchange rate (the
-     same one the ≈ badge and cheapest-price capture already use) to
-     convert chaosValue into Exalted terms; falls back to chaos if that
-     rate or "Exalted Orb" specifically hasn't loaded yet, rather than
-     showing nothing. Uses the same "ex" abbreviation PH.ui.formatPrice
-     gives a real Exalted-priced trade, via the shared
-     PH.ui.abbreviateCurrency, rather than a second hardcoded label. */
-  function formatNinjaValue({ chaosValue, divineValue }, version) {
+     PoE2 briefly showed Exalted Orb below the divine threshold instead of
+     chaos, on the premise that Exalted was PoE2's actual common bulk
+     currency — reverted since it read as far less intuitive in practice
+     than just matching PoE1's chaos pairing (e.g. a 274-divine price
+     converting to "≈ 67671 ex"). */
+  function formatNinjaValue({ chaosValue, divineValue }, _version) {
     if (divineValue >= 1) return PH.prices.formatDivine(divineValue);
-    if (version === "2") {
-      const exaltedInChaos = PH.prices.currentRate()?.chaosValueByName?.["Exalted Orb"];
-      if (exaltedInChaos) return `${Math.round(chaosValue / exaltedInChaos)} ${PH.ui.abbreviateCurrency("Exalted Orb")}`;
-    }
     return `${Math.round(chaosValue)}c`;
   }
 
@@ -807,7 +819,7 @@ PH.bookmarks = (() => {
      project (a folder's total flipping between its real value and a much
      smaller wrong one on every render), caught live via the developer's
      own hover-popup screenshot showing two history entries seconds apart
-     (8.0 div, then 222 ex — a ~15x undervaluation from exactly this
+     (8.0 Div, then 222 ex — a ~15x undervaluation from exactly this
      floor-during-a-temporarily-unloaded-rate scenario). */
   function toChaosEquivalent(entry) {
     const real = PH.prices.chaosEquivalentOf(entry.amount, entry.currency);
@@ -879,11 +891,8 @@ PH.bookmarks = (() => {
   /* Used for Total Cost, which is always tracked in chaos-equivalent (see
      totalCostFor) but reads better in divine once it's worth 1+ — same
      "don't guess" rule as everywhere else: no rate loaded means it just
-     stays in the small-unit fallback rather than showing a stale or
-     fabricated conversion. version ("1"/"2", the folder's own — see
-     folderRow) picks Exalted over Chaos as that small unit for PoE2, via
-     PH.prices.smallUnitAmount — see the note there and in
-     poe2-exalt-replaces-chaos-in-hierarchy for why. */
+     stays in the small-unit (chaos) fallback rather than showing a stale
+     or fabricated conversion, via PH.prices.smallUnitAmount. */
   function formatChaosOrDivine(amount, version) {
     const rate = PH.prices.currentRate();
     return rate && amount >= rate.divineInChaos
@@ -912,9 +921,9 @@ PH.bookmarks = (() => {
      (Total Cost's gets a "Total Cost: " prefix the popup rows don't need),
      formatAmount is the bare price used in each popup row. version is only
      used for the diff column's own formatChaosDelta call (Total Cost's
-     diff is always a chaos-equivalent number needing the same PoE2-uses-
-     Exalted substitution regardless of which caller this is); tradeRow's
-     own formatAmount/formatLatest already close over whatever they need
+     diff is always a chaos-equivalent number, formatted via
+     smallUnitAmount regardless of which caller this is); tradeRow's own
+     formatAmount/formatLatest already close over whatever they need
      independently, so this doesn't affect those. */
   function priceTrendUI(history, { badgeClass, formatLatest, formatAmount, historyTitle, trendTitle, version }) {
     const latest = history.at(-1) ?? null;

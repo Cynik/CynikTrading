@@ -166,6 +166,7 @@ PH.ui = (() => {
     "Exalted Orb": "ex",
     "Orb of Alchemy": "alch",
     "Gemcutter's Prism": "gcp",
+    "Orb of Annulment": "Annul",
   };
   const abbreviateCurrency = (name) => CURRENCY_ABBREVIATIONS[name] ?? name;
 
@@ -179,7 +180,7 @@ PH.ui = (() => {
      do for every non-divine currency before readCurrency could tell them
      apart. */
   function formatPrice({ amount, currency }) {
-    if (currency === "divine") return `${amount} div`;
+    if (currency === "divine") return `${amount} Div`;
     if (currency === "chaos") return `${amount}c`;
     return `${amount} ${abbreviateCurrency(currency)}`;
   }

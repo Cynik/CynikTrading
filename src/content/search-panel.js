@@ -11,6 +11,7 @@ window.PH = window.PH || {};
 
 PH.searchPanel = (() => {
   const SEARCH_INPUT = ".search-panel .search-bar .search-left input";
+  const SEARCH_SELECTED = ".search-panel .search-bar .search-left .multiselect__single";
   const CATEGORY_INPUT =
     ".search-advanced-items .filter-group:nth-of-type(1) .filter-property:nth-of-type(1) input";
   const RARITY_INPUT =
@@ -28,7 +29,9 @@ PH.searchPanel = (() => {
     /* "Any" is GGG's own placeholder for "nothing picked" here, not a real
        selection — reading it as one is how "Any (Any)" bookmark titles
        happened. */
-    return value && value !== "Any" ? value : null;
+    /* The "~" the extension adds for fuzzy search isn't part of the name. */
+    const bare = value?.replace(/^~/, "").trim();
+    return bare && bare !== "Any" ? bare : null;
   };
 
   /* The name (+ base type) of the first visible result — useful when the
@@ -49,7 +52,13 @@ PH.searchPanel = (() => {
        the item name you typed  >  "Body Armour (Rare)"  >  the first
        result's own name  >  the first mod  >  a plain fallback */
   function recommendTitle() {
-    const name = readValue(SEARCH_INPUT);
+    /* The item picker is a multiselect: once an item is chosen its name is
+       shown in a separate "single value" element and the input itself is
+       empty, so check both. */
+    const name =
+      readValue(SEARCH_INPUT) ||
+      document.querySelector(SEARCH_SELECTED)?.textContent?.trim() ||
+      null;
     if (name) return name;
 
     const category = readValue(CATEGORY_INPUT);

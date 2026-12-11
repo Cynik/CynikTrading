@@ -228,41 +228,23 @@
                     (Saved listings' "Search this exact item") refuses to call
                     GGG's trade API again before this time, per whatever
                     the API's own x-rate-limit-* response headers most
-                    recently said our budget was. Shared across tabs since
-                    the content script has no persistent process of its own.
-     tradeFetchCooldown  number | null   same shape and purpose as
-                    tradeSearchCooldown, but for /api/trade/fetch — a
-                    separate rate-limit budget from /api/trade/search's own,
-                    tracked separately because a results tab's own page load
-                    consumes it (to render the listings /search found) even
-                    though this content script never calls /fetch for
-                    listing data itself; see PH.saved.fetchListingHeaders
-                    and the note above it for why this call exists at all.
+                    recently said our budget was. Written by searchTrade
+                    from its own response and by the service worker from
+                    every trade search response it observes.
+     tradeFetchCooldown  number | null   same shape as tradeSearchCooldown,
+                    for /api/trade/fetch — a separate, tighter budget that a
+                    results page spends loading its listings. Written by the
+                    service worker from observed /fetch responses; shown as
+                    a countdown on the rate-limit pill.
      tradeRateState  { search, fetch }  each null or { policy, entries,
-                    recordedAt } — the last real x-rate-limit-* reading
-                    PH.rateLimitOverlay parsed from that endpoint's own
-                    response headers (policy is GGG's own label, e.g.
+                    recordedAt } — the latest x-rate-limit-* reading for
+                    that endpoint, parsed by the service worker from the
+                    response headers of trade requests the user's own
+                    browsing made (policy is GGG's own label, e.g.
                     "trade-search-request-limit"; entries is one
                     { maxCount, period, currentCount } per rate-limit
-                    window). Persisted (unlike tradeSearchCooldown/
-                    tradeFetchCooldown above, which only need the single
-                    "blocked until" moment) so the rate-limit pill in the
-                    panel header still has real numbers to decay from and
-                    display right after a fresh page load, not just within
-                    the tab that happened to make the request.
-     tradeLinkClicks  [ epoch ms, ... ]  timestamps of every bookmark
-                    trade-link click (PH.bookmarks' tradeRow, both the row's
-                    own link and its "Open live search" menu item) — this
-                    tab has no way to see the real request(s) that clicking
-                    one actually makes on GGG's side (it navigates away
-                    before any response comes back to us), so the rate-limit
-                    pill instead adds however many of these fall inside a
-                    given window's own period on top of that window's last
-                    real decayed count, an estimate rather than a real
-                    reading. Pruned on every write to whatever window the
-                    longest currently-known real rate-limit period is (falls
-                    back to a fixed default before any real data exists),
-                    so this never grows without bound.
+                    window). Persisted so the rate-limit pill shows real
+                    numbers in every tab and right after a page load.
      settings     { tildePrefix, showPriceConversion, sortByTruePrice }
      leagues      { "1": "Allflame", "2": "Runes of Aldur" }   last seen per game
 
@@ -310,7 +292,6 @@ PH.store = (() => {
     tradeSearchCooldown: null,
     tradeFetchCooldown: null,
     tradeRateState: { search: null, fetch: null },
-    tradeLinkClicks: [],
     settings: { tildePrefix: true, showPriceConversion: true, sortByTruePrice: true },
     leagues: {},
   };
@@ -931,47 +912,6 @@ PH.store = (() => {
     return (await readAll()).tradeRateState;
   }
 
-  async function setTradeRateState(endpoint, data) {
-    const tradeRateState = await getTradeRateState();
-    await PH.browserAPI.storage.local.set({ tradeRateState: { ...tradeRateState, [endpoint]: data } });
-  }
-
-  const CLICK_HORIZON_DEFAULT_SECONDS = 120;
-  const CLICK_HORIZON_MAX_SECONDS = 900;
-
-  /* How far back tradeLinkClicks needs to reach to be useful: at least the
-     longest rate-limit window we've actually seen (no point pruning a click
-     that's still inside a real window PH.rateLimitOverlay is tracking), but
-     capped so a policy with a very long window (GGG's real search policy
-     carries one over 21600s) can't make this grow for hours — a warning
-     about clicking too fast only makes sense over a much shorter horizon
-     than that anyway. Falls back to a fixed default before any real
-     tradeRateState exists yet. */
-  function clickHorizonSeconds(tradeRateState) {
-    const periods = [tradeRateState?.search, tradeRateState?.fetch]
-      .filter(Boolean)
-      .flatMap((endpoint) => endpoint.entries.map((entry) => entry.period));
-    if (!periods.length) return CLICK_HORIZON_DEFAULT_SECONDS;
-    return Math.min(Math.max(...periods), CLICK_HORIZON_MAX_SECONDS);
-  }
-
-  async function getTradeLinkClicks() {
-    return (await readAll()).tradeLinkClicks;
-  }
-
-  /* Called on every bookmark trade-link click (see PH.bookmarks' tradeRow) —
-     there's no response for this tab to read a real rate-limit reading from,
-     since the click navigates away before one could come back, so this is
-     the only record that click ever happened. */
-  async function recordTradeLinkClick() {
-    const data = await readAll();
-    const horizonMs = clickHorizonSeconds(data.tradeRateState) * 1000;
-    const now = Date.now();
-    const tradeLinkClicks = data.tradeLinkClicks.filter((t) => now - t < horizonMs);
-    tradeLinkClicks.push(now);
-    await PH.browserAPI.storage.local.set({ tradeLinkClicks });
-  }
-
   /* --------------------------------------------------------------- settings */
 
   async function getSettings() {
@@ -1000,7 +940,7 @@ PH.store = (() => {
     getSavedGroups, createSavedGroup, renameSavedGroup, setListingGroup, ungroupListings,
     setPendingPriceCapture, getPendingPriceCapture, clearPendingPriceCapture,
     getTradeSearchCooldown, setTradeSearchCooldown, getTradeFetchCooldown, setTradeFetchCooldown,
-    getTradeRateState, setTradeRateState, getTradeLinkClicks, recordTradeLinkClick,
+    getTradeRateState,
     noteLeague, getSettings, getLastSeenLeagues, onChange,
   };
 })();

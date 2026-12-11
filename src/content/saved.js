@@ -748,11 +748,9 @@ PH.saved = (() => {
     });
   }
 
-  /* version ("1"/"2", the listing's own location.version) picks Exalted
-     over Chaos as the below-divine unit for PoE2, via
-     PH.prices.smallUnitAmount — same substitution bookmarks.js's own copy
-     of this function uses; see poe2-exalt-replaces-chaos-in-hierarchy for
-     why. */
+  /* Chaos is the below-divine unit for both games, via
+     PH.prices.smallUnitAmount — same as bookmarks.js's own copy of this
+     function. */
   function formatChaosDelta(diff, version) {
     const abs = Math.abs(diff);
     const sign = diff > 0 ? "+" : "-";
@@ -1543,15 +1541,10 @@ PH.saved = (() => {
          below), refusing new calls with a toast rather than retrying
          silently, mirroring PoE-Overlay-Community-Fork's own
          TradeRateLimitService.
-       - /api/trade/fetch is also called now (see fetchListingHeaders), but
-         strictly for its response headers, to track its own separate
-         rate-limit budget — never its body. Unlike a price-checker, we
-         never source a listing's own item/mod data from it; the DOM
-         capture this feature already has stays the only source of truth
-         for what gets saved. See the long comment above
-         fetchListingHeaders for the full reasoning (including why mixing
-         /fetch's own data in would be actively unsafe, not just
-         unnecessary).
+       - /api/trade/fetch is never called from here. The results tab's own
+         page load makes that request, and its rate-limit headers reach the
+         tradeFetchCooldown/rate-limit pill through the service worker's
+         read-only header listener like every other trade request.
 
      Each stat filter's min AND max are both set to the exact rolled value
      (not just a minimum) — the tightest possible match, since the goal is
@@ -1839,10 +1832,6 @@ PH.saved = (() => {
        have nothing to read off an empty results page anyway. */
     if (result.total > 0) {
       await PH.store.setPendingPriceCapture(listing.id);
-      /* Fire-and-forget, not awaited — see the note above
-         fetchListingHeaders for why this call exists and why its own
-         result never affects anything else this click does. */
-      fetchListingHeaders(result.ids.slice(0, 1), result.id, version);
     }
 
     const url = PH.location.buildUrl({ version, type: "search", slug: result.id }, league);
@@ -1867,8 +1856,8 @@ PH.saved = (() => {
 
   /* POSTs one search to GGG's trade API and returns { id, total, ids }
      (ids being the matched listings' own ids, cheapest first per this
-     request's own sort — see rebuildSearch's request.sort — for
-     fetchListingHeaders below to use) on success, or { error: <message> }
+     request's own sort — see rebuildSearch's request.sort) on success, or
+     { error: <message> }
      on any failure — cooldown refusal, a network error, a non-2xx
      response, or a malformed one. error is the same text the toast below
      shows, just also handed back to the caller — a real report showed the
@@ -1917,7 +1906,8 @@ PH.saved = (() => {
       const blockedUntil = rateLimitCooldown(rateData);
       if (blockedUntil) await PH.store.setTradeSearchCooldown(blockedUntil);
       else reportRateLimitWarning(rateData, "search");
-      PH.rateLimitOverlay?.update("search", rateData, blockedUntil);
+      /* The rate-limit pill isn't updated here: the service worker reads
+         this same response's headers and stores them for it. */
     }
 
     if (!response.ok) {
@@ -1937,65 +1927,6 @@ PH.saved = (() => {
     return { id: data.id, total: data.total ?? 0, ids: data.result ?? [] };
   }
 
-  /* Calls /api/trade/fetch purely to read its response headers — never its
-     body. Added 2026-08 alongside a real, screenshot-confirmed problem:
-     the results tab rebuildSearch opens makes its own /api/trade/fetch
-     call to actually render the listings /search found, against a
-     separate, much tighter rate-limit budget than /api/trade/search's own
-     (a real rate-limit inspector's readout showed /fetch's tightest rule
-     as 2 requests per 6 seconds, vs /search's 5 per 12) — a budget this
-     content script otherwise has no way to see at all, since that request
-     is made by the trade site's own client code, not by any fetch() of
-     ours. This call exists solely to get real headers for that budget, the
-     same way searchTrade's own POST already gives us real headers for
-     /search's. The response body is deliberately never parsed: GGG's real
-     /fetch response (verified against a captured real example in
-     PoE-Overlay-Community-Fork's own docs, doc/poe/api_trade_fetch.json)
-     does carry full item data, but its own per-mod stat ids
-     (item.extended.mods.*[].magnitudes[].hash, a numeric hash like
-     "explicit.stat_4052037485") are a different, incompatible scheme from
-     the semantic data-field ids this feature's own search filters already
-     depend on (see modLines) — mixing the two in would silently break
-     "Search this exact item" for any mod sourced the wrong way. The DOM
-     capture this feature already has (modLines/itemProperties, refreshed
-     on every real re-search — see snapshotFromRow) stays the only source
-     of truth for what actually gets saved.
-
-     Only ever called for the single cheapest matched listing (ids[0] from
-     searchTrade's own price-ascending sort) — one id is enough to read
-     real headers from, no reason to spend more of the very budget this is
-     trying to protect than that. Fire-and-forget from rebuildSearch (never
-     awaited) — its only effect is future rate-limit state, nothing this
-     click's own success depends on, so a failure here is silent and never
-     blocks or delays opening the real results tab.
-
-     ?query=<searchId> is included even though its own value is never used
-     here — every real call to this endpoint seen in reference source
-     (APT's pathofexile-trade.ts) includes it, and there's no confirmed
-     evidence this endpoint behaves the same without it, so this matches
-     the verified shape rather than guessing it's safe to drop. */
-  async function fetchListingHeaders(ids, searchId, version) {
-    if (!ids.length) return;
-    const cooldown = await PH.store.getTradeFetchCooldown();
-    if (cooldown && Date.now() < cooldown) return;
-
-    const base = version === "2" ? "trade2" : "trade";
-    let response;
-    try {
-      response = await fetch(`${TRADE_API_HOST}/api/${base}/fetch/${ids.join(",")}?query=${encodeURIComponent(searchId)}`);
-    } catch {
-      return;
-    }
-
-    const rateData = parseRateLimitHeaders(response.headers);
-    if (rateData) {
-      const blockedUntil = rateLimitCooldown(rateData);
-      if (blockedUntil) await PH.store.setTradeFetchCooldown(blockedUntil);
-      else reportRateLimitWarning(rateData, "fetch");
-      PH.rateLimitOverlay?.update("fetch", rateData, blockedUntil);
-    }
-  }
-
   /* GGG's rate-limit headers, per policy this response's request was
      charged against (there can be several at once — e.g. one window for
      "requests per few seconds", another for "requests per few minutes"):
@@ -2004,11 +1935,10 @@ PH.saved = (() => {
        x-rate-limit-account: 8:10:60,50:600:1800    "count:period(s):timeout(s)"
        x-rate-limit-account-state: 3:10:0,12:600:0  "count:period(s):timeout(s-if-blocked)"
 
-     Shared by both searchTrade and fetchListingHeaders — each endpoint has
-     its own separate rate-limit budget (see tradeSearchCooldown/
-     tradeFetchCooldown in store.js), but the header shape and the logic
-     for reading it are identical either way, so this doesn't care which
-     one called it. Simplified from PoE-Overlay-Community-Fork's own
+     Used for searchTrade's own response, so its cooldown takes effect
+     before the call returns. (The service worker parses the same headers
+     on every trade response, including this one, for the rate-limit pill
+     and both endpoints' cooldowns.) Simplified from PoE-Overlay-Community-Fork's own
      TradeRateLimitService: they track a full sliding-window ledger of past
      request timestamps (needed since they call these endpoints far more
      often than we do); we only ever make one call to either endpoint per
@@ -2019,11 +1949,8 @@ PH.saved = (() => {
      purpose: this only ever sees the budget as of the one response it's
      given. For /api/trade/search specifically, rebuildSearch's own
      results tab then loads that search's real results page, which makes
-     at least one more request of its own — against /api/trade/fetch's
-     separate budget, which fetchListingHeaders exists to give us
-     visibility into, but even that call's own response only reflects
-     state as of itself, not whatever the tab's own simultaneous load also
-     does. A real user screenshot confirmed the gap this margin closes:
+     at least one more request of its own, whose effect on the budget
+     isn't known until after it lands. A real user screenshot confirmed the gap this margin closes:
      three clicks reactively approved by an earlier (>= maxCount) version
      of this check still hit GGG's own "Rate limit exceeded" error on the
      results tab itself, meaning the budget was already exhausted by the
@@ -2035,11 +1962,8 @@ PH.saved = (() => {
      (a rule like "Account" or "Ip" can carry several windows at once, e.g.
      "8 per 10s" and "50 per 600s"), plus the policy name (x-rate-limit-
      policy, e.g. "trade-search-request-limit" — GGG's own label for which
-     budget this endpoint is charged against, shown as-is by
-     PH.rateLimitOverlay so its readout matches what a real rate-limit
-     inspector shows). Shared by rateLimitCooldown, reportRateLimitWarning,
-     and PH.rateLimitOverlay below, all three of which used to each re-parse
-     the same raw headers independently. Returns null when the response
+     budget this endpoint is charged against). Shared by rateLimitCooldown
+     and reportRateLimitWarning below. Returns null when the response
      carries no rate-limit headers at all (calls that never hit a
      rate-limited endpoint). */
   function parseRateLimitHeaders(headers) {

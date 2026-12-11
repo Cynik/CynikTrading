@@ -121,5 +121,93 @@ PH.location = (() => {
     return REALMS.includes(league.slice(0, slash)) ? league.slice(slash + 1) : league;
   }
 
-  return { current, parsePath, parseUrl, buildUrl, resolveLeague, displayLeague };
+  /* ----------------------------------------------------------------------
+     Search-query decoding.
+
+     PoE1's slug (and PoE2's own "exchange" type) is a short, server-issued
+     opaque token — there's a search stored on GGG's servers somewhere, and
+     the slug is just its lookup key, with no content a client can read.
+     But a plain PoE2 "search" slug is not that: it's the filter query
+     itself, gzip-compressed and base64url-encoded directly into the URL —
+     verified 2026-09 against a real captured slug, which inflates straight
+     to `{"status":{...},"stats":[...]}`, the same shape as GGG's own
+     trade-search POST body.
+
+     That matters because the trade site mints a brand-new slug every time
+     a search is (re-)submitted — clicking "Search" or "Activate Live
+     Search" again, even with every filter unchanged, swaps the URL to a
+     different slug. A bookmark keyed on the old slug string then silently
+     stops matching that page at all (a real report: a trade's price
+     history just stopped advancing after the user re-ran the search it was
+     tracking). Comparing the *decoded* content instead of the raw string
+     tells the two apart correctly: still the same query vs. actually a
+     different one, rather than guessing from navigation timing.
+     ---------------------------------------------------------------------- */
+  const decodeCache = new Map(); // slug -> parsed query object, or null if undecodable
+
+  function base64UrlToBytes(slug) {
+    const b64 = slug.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  /* The parsed query object for a PoE2 search slug, or null — for a PoE1/
+     exchange slug (not gzip at all) this just fails to decode and returns
+     null rather than throwing; callers treat null as "can't tell," never as
+     "different." Memoized: the same slug is decoded at most once, since a
+     poll tick can end up asking about the same handful of slugs repeatedly. */
+  async function decodeSearchQuery(slug) {
+    if (!slug) return null;
+    if (decodeCache.has(slug)) return decodeCache.get(slug);
+
+    let result = null;
+    try {
+      const bytes = base64UrlToBytes(slug);
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+      result = JSON.parse(await new Response(stream).text());
+    } catch {
+      result = null;
+    }
+
+    decodeCache.set(slug, result);
+    return result;
+  }
+
+  /* Deep equality that ignores object-key order (two encodings of the same
+     query can rebuild that object in a different key order without the
+     query itself differing) but keeps array order significant — the stats
+     list is an ordered set of filter groups, not an unordered bag. */
+  function deepEqual(a, b) {
+    if (a === b) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a == null || b == null) return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {
+      return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+    }
+    const aKeys = Object.keys(a).sort();
+    const bKeys = Object.keys(b).sort();
+    return aKeys.length === bKeys.length &&
+      aKeys.every((k, i) => k === bKeys[i]) &&
+      aKeys.every((k) => deepEqual(a[k], b[k]));
+  }
+
+  /* Whether two search slugs are the same underlying query even though the
+     raw ID strings differ. Exact string equality is checked first (the
+     common case, and the only thing that works for an opaque PoE1/exchange
+     slug); decoding is only attempted once that's already failed. Returns
+     false — never a guess — when either side won't decode. */
+  async function searchQueriesMatch(slugA, slugB) {
+    if (!slugA || !slugB) return false;
+    if (slugA === slugB) return true;
+    const [a, b] = await Promise.all([decodeSearchQuery(slugA), decodeSearchQuery(slugB)]);
+    return a != null && b != null && deepEqual(a, b);
+  }
+
+  return {
+    current, parsePath, parseUrl, buildUrl, resolveLeague, displayLeague,
+    decodeSearchQuery, searchQueriesMatch,
+  };
 })();
