@@ -16,10 +16,66 @@
   label small { display: block; color: #6f736f; font-size: 11px; line-height: 1.4; }
   code { background: #23282f; border-radius: 3px; padding: 0 3px;
          font-family: ui-monospace, monospace; color: #cbb277; }
+  .update { display: flex; align-items: center; justify-content: space-between;
+            gap: 10px; margin: -12px -12px 12px; padding: 10px 12px;
+            background: #343b47; border-bottom: 1px solid #454e5c;
+            font-size: 13px; font-weight: 600; letter-spacing: .04em;
+            text-transform: uppercase; color: #f1eee5; }
+  .update[hidden] { display: none; }
+  .update button { font: inherit; font-size: 12px; text-transform: none; letter-spacing: 0;
+                   padding: 6px 11px; border: 1px solid #8a7440; border-radius: 3px;
+                   background: linear-gradient(#4a3c24, #362c19); color: #d4af5a;
+                   cursor: pointer; }
+  .update button:hover { border-color: #d4af5a; }
   .hint { margin-top: 12px; padding-top: 10px; border-top: 1px solid #2e333b;
           color: #6f736f; font-size: 11px; line-height: 1.5; }
+  [hidden] { display: none !important; }
+
+  /* The import question, which takes the popup over on a page with a build. */
+  #import { position: relative; display: flex; flex-direction: column; gap: 12px; text-align: center; }
+  #import-logo { width: 40px; height: 40px; margin: 4px auto 0; }
+  #import-text { margin: 0 16px; font-weight: 600; line-height: 1.4; }
+  #import-close { position: absolute; top: -6px; right: -6px; padding: 2px 6px; border: 0;
+                  background: none; color: #8d8a83; font: inherit; cursor: pointer; }
+  #import-close:hover { color: #e6e3dc; }
+  #import-choices { display: flex; flex-direction: column; gap: 6px; max-height: 300px;
+                    overflow-y: auto; text-align: left; font-size: 12px; }
+  /* Each version is a row that lights up in gold once picked, its tick at the end. */
+  #import-choices label { flex: none; align-items: center; justify-content: space-between;
+                          padding: 7px 10px; border: 1px solid #2e333b; border-radius: 3px; }
+  #import-choices label:hover { border-color: #8a7440; }
+  #import-choices label:has(input:checked) { background: #2c2618; border-color: #8a7440; color: #d4af5a; }
+  #import-choices label:has(input:focus-visible) { outline: 1px solid #c9a44c; outline-offset: -1px; }
+  #import-choices input { appearance: none; order: 1; flex: none; width: 12px; height: 12px; margin: 0; }
+  #import-choices input:checked::after { content: "✓"; display: block; line-height: 12px; }
+  #import-choices input:indeterminate::after { content: "–"; display: block; line-height: 12px; }
+  #import-choices label.every, #import-choices label.every:has(input:checked) {
+    padding: 0 10px; border-color: transparent; background: none; color: #8d8a83; }
+  #import-go { width: 100%; padding: 7px; border: 1px solid #8a7440; border-radius: 3px;
+               background: linear-gradient(#4a3c24, #362c19); color: #d4af5a;
+               font: inherit; font-weight: 600; cursor: pointer; }
+  #import-go:hover, #import-go:focus-visible { border-color: #d4af5a; outline: none; }
+  #import-go:disabled { opacity: .45; cursor: default; }
+
+  #shortcut { display: block; width: 100%; margin-top: 10px; padding: 0; border: 0; background: none;
+              color: #cbb277; font: inherit; font-size: 11px; text-align: left; text-decoration: underline;
+              cursor: pointer; }
 </style>
 
+<div class="update" id="update" hidden>
+  <span>Update available</span>
+  <button type="button" id="reload">↻ Update now</button>
+</div>
+
+<section id="import" hidden>
+  <button type="button" id="import-close" title="Dismiss" aria-label="Dismiss">✕</button>
+  <img id="import-logo" alt="" hidden />
+  <div id="import-text"></div>
+  <div id="import-choices" hidden></div>
+  <button type="button" id="import-go" hidden>Import</button>
+</section>
+
+<main id="settings">
 <h1>Trade Helper</h1>
 <div class="rate" id="rate">Loading exchange rate…</div>
 
@@ -32,8 +88,8 @@
 
 <label>
   <input type="checkbox" id="prices" />
-  <span>Show chaos ↔ divine on listings
-    <small>Appends the other currency's value next to each price. Rate from poe.ninja, cached 15 minutes.</small>
+  <span>Show other currencies on listings
+    <small>Adds each price in chaos, divine or exalted too. Rates from poe.ninja, cached 15 minutes.</small>
   </span>
 </label>
 
@@ -45,5 +101,9 @@
 </label>
 
 <div class="hint">Bookmarks and saved listings live in the panel on the trade page itself — click the ‹ tab on the right edge.</div>
+<div class="hint">To bring in a PoE 2 build, press <b>Alt+E</b> or click this icon on a poe.ninja character, a Mobalytics guide, a pobb.in paste or a build open in Solved Exile.</div>
+<button type="button" id="shortcut" hidden>Alt+E isn't set for Trade Helper. Set it.</button>
+</main>
 
+<script src="import.js"></script>
 <script src="popup.js"></script>

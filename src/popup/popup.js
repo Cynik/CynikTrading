@@ -1,15 +1,7 @@
-/* The popup is only settings now — bookmarks moved into the in-page panel.
-   It's destroyed the moment you click away, so it reads fresh every time. */
+/* The popup's settings. It is destroyed on a click elsewhere, so it reads them
+   fresh every time. On a page that holds a build, import.js takes it over. */
 
-/* See the matching note in store.js — Firefox's `browser.*` is promise-
-   based, its `chrome.*` compat alias isn't, so every `await` below needs
-   whichever global is actually the real one for this browser. The popup is
-   its own execution context (not a content script), so it gets its own
-   copy of this rather than sharing store.js's. Read as the bare `browser`/
-   `chrome` identifier, not `window.browser`/`window.chrome` — store.js's
-   own note has the real Firefox bug this avoided there; not confirmed to
-   bite an extension page like this popup too, but there's no reason to
-   keep the same risky pattern here once it's known to be wrong. */
+/* Firefox's `browser.*` returns promises where its `chrome.*` doesn't. */
 const browserAPI = typeof browser !== "undefined" ? browser : chrome;
 
 const rateEl = document.getElementById("rate");
@@ -55,12 +47,45 @@ async function bindToggle(box, key) {
 async function activeGame() {
   try {
     const [tab] = await browserAPI.tabs.query({ active: true, currentWindow: true });
-    const path = tab?.url ? new URL(tab.url).pathname : "";
-    return path.startsWith("/trade2") ? "poe2" : "poe1";
+    const url = tab?.url ? new URL(tab.url) : null;
+    const path = url?.pathname ?? "";
+    const poe2 = path.startsWith("/trade2") || /^\/trade\/\w+\/poe2\//.test(path)
+      || /(^|\.)pathofexile2\.com$/.test(url?.hostname ?? "");
+    return poe2 ? "poe2" : "poe1";
   } catch {
     return "poe1";
   }
 }
+
+/* Reloads the extension so updated files take effect, then (via the
+   service worker, since this popup dies with the reload) refreshes any open
+   trade tabs — their old content scripts are orphaned by the reload. */
+let warned = false;
+document.getElementById("reload").addEventListener("click", async (event) => {
+  /* An update stops whatever is running, so that takes a second press. */
+  const button = event.currentTarget;
+  const reply = warned ? null : await browserAPI.runtime.sendMessage({ type: "PH_BUSY" }).catch(() => null);
+  if (reply?.busy) {
+    warned = true;
+    button.textContent = "Still working. Update anyway?";
+    return;
+  }
+  await browserAPI.storage.local.set({ refreshTradeTabsAfterReload: true });
+  browserAPI.runtime.reload();
+});
+
+/* Shows the "Update available" strip only when the files on disk differ from
+   what this extension loaded with — only ever true for an unpacked copy
+   being edited. The service worker owns the comparison. */
+async function checkForUpdate() {
+  try {
+    const res = await browserAPI.runtime.sendMessage({ type: "CHECK_FOR_UPDATE" });
+    if (res?.updateAvailable) document.getElementById("update").hidden = false;
+  } catch {
+    /* no worker answer — just leave the strip hidden */
+  }
+}
+checkForUpdate();
 
 /* Chaos Orb is the divine<->"small unit" pairing for both games. */
 async function showRate() {
@@ -82,3 +107,6 @@ bindToggle(tildeBox, "tildePrefix");
 bindToggle(pricesBox, "showPriceConversion");
 bindToggle(sortBox, "sortByTruePrice");
 showRate();
+
+
+

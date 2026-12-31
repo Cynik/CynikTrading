@@ -6,7 +6,7 @@
    this file (wiring).
    ========================================================================= */
 
-const LOG = (...args) => console.log("[PoE Helper]", ...args);
+var LOG = (...args) => console.log("[PoE Helper]", ...args);
 
 /* -------------------------------------------------------------------------
    FEATURE — Type "~" for me automatically in stat filter and item boxes
@@ -20,13 +20,14 @@ const LOG = (...args) => console.log("[PoE Helper]", ...args);
    it there: a stat box always starts with "~" (a re-opened stat keeps its
    text behind it), and clearing or editing the text puts it straight back.
    The item-name box gets it in front of any text it holds, but an empty
-   one is left empty. Never doubled up ("~~life"). The popup toggle is the
+   one is left empty. Never doubled up ("~~life"). Any text after the "~" is
+   highlighted on focus so it can be typed over. The popup toggle is the
    only way to turn this off. */
 
-const STAT_FILTER_INPUT = 'input.multiselect__input, .filter-select input[type="text"]';
-const TILDE = "~";
+var STAT_FILTER_INPUT = 'input.multiselect__input, .filter-select input[type="text"]';
+var TILDE = "~";
 
-let tildeEnabled = true;
+var tildeEnabled = true;
 
 /* The "~" goes on the stat-filter boxes and the item-name box. The other
    multiselects (category, rarity, …) are left alone: a "~" there would wipe
@@ -41,7 +42,7 @@ function boxKind(input) {
 
 /* Clicking an already-picked stat swaps its label for a brand-new, empty
    search box. Remember the label so the box can be seeded with it. */
-let pickedStat = null;
+var pickedStat = null;
 document.addEventListener(
   "mousedown",
   (event) => {
@@ -79,18 +80,59 @@ function fillTilde(input, kind) {
    have attached a listener to it. The site also resets the box's text as it
    opens, which can land after the focus, so re-check briefly while the box is
    still the active element. */
+/* When the box already holds text past the "~", that text is highlighted on
+   focus, so typing replaces it while the "~" stays put. The highlight is
+   re-applied on each re-check until the user starts typing, because the
+   site's own resets and the click's mouseup would otherwise drop it. */
+var autoSelectInput = null;
+
+function selectAfterTilde(input) {
+  if (autoSelectInput !== input || !input.value.startsWith(TILDE) || input.value.length <= TILDE.length) return;
+  input.setSelectionRange(TILDE.length, input.value.length);
+}
+
 document.addEventListener("focusin", (event) => {
   const input = event.target;
   if (!(input instanceof HTMLInputElement)) return;
   const kind = boxKind(input);
   if (!kind) return;
+  if (kind === "item") document.dispatchEvent(new CustomEvent("ph-take-typed"));
+  autoSelectInput = tildeEnabled ? input : null;
   fillTilde(input, kind);
+  selectAfterTilde(input);
   for (const delay of [0, 60, 200]) {
     setTimeout(() => {
-      if (document.activeElement === input) fillTilde(input, kind);
+      if (document.activeElement !== input) return;
+      fillTilde(input, kind);
+      selectAfterTilde(input);
     }, delay);
   }
+  setTimeout(() => {
+    if (autoSelectInput === input) autoSelectInput = null;
+  }, 250);
 });
+
+/* The mouseup that ends the focusing click would collapse the highlight into
+   a caret; swallow it while the highlight is still pending. */
+document.addEventListener(
+  "mouseup",
+  (event) => {
+    if (event.target === autoSelectInput && autoSelectInput.selectionStart !== autoSelectInput.selectionEnd) {
+      event.preventDefault();
+    }
+  },
+  true
+);
+
+/* Once the user types, stop re-highlighting so their keystrokes aren't
+   selected out from under them. */
+document.addEventListener(
+  "keydown",
+  (event) => {
+    if (event.target === autoSelectInput) autoSelectInput = null;
+  },
+  true
+);
 
 /* Keep the "~" in place while typing: clearing a stat box or editing its text
    puts it straight back in front of whatever is there. */
@@ -121,10 +163,14 @@ function scan() {
   PH.panel.mount();
   PH.prices.annotate();
   PH.prices.sortResultsByPrice();
+  PH.runeless.mark(); // ahead of the deals, which pass over what it marks
+  PH.prices.markDeals();
   PH.saved.enhanceRows();
+  PH.itemButtons.enhanceRows();
+  PH.solved.enhanceRows();
 }
 
-let scanQueued = false;
+var scanQueued = false;
 function queueScan() {
   if (scanQueued) return;
   scanQueued = true;
@@ -147,11 +193,11 @@ function watchDom() {
    the window has focus, so a background tab costs nothing.
    ------------------------------------------------------------------------- */
 
-const POLL_MS = 500;
-let lastPath = null;
-let pollTimer = null;
-/* Reset on every navigation; see checkResultsForPricing below. */
-let lastPricedRowId = null;
+var POLL_MS = 500;
+var lastPath = null;
+var pollTimer = null;
+/* What was last priced; see checkResultsForPricing below. */
+var lastPricedRowId = null;
 
 async function checkLocation() {
   const path = window.location.pathname;
@@ -165,31 +211,36 @@ async function checkLocation() {
 
 /* Once real results are showing for whatever search we're now on, ask
    Bookmarks to record a price observation if this happens to be a search
-   we've saved, and ask Saved listings to do the same if this tab was
-   opened by "Search this exact item". This is the same DOM the page
+   we've saved. This is the same DOM the page
    already loaded on its own; nothing is fetched or clicked to make this
    happen.
 
    Keyed off the current cheapest row's own data-id, not a one-shot "already
    priced this visit" flag — the trade site's own Live Search updates
    results in place with no navigation at all, so a flag reset only on URL
-   change meant a cheaper listing that appeared after the first capture (a
-   real report: a page sitting on Live Search surfaced a much cheaper
-   Exalted-priced listing than whatever was cheapest at initial load, but
-   the bookmark kept showing that stale first price indefinitely) never
-   got captured until the next full navigation. Re-checking whenever the
+   change meant a cheaper listing that appeared after the first capture
+   would not be recorded until the next full navigation. Re-checking whenever the
    cheapest row's identity changes catches that; PH.store's own price
    history already collapses a same-price recheck into a timestamp refresh
    rather than a new slot, so calling this more often than "once per visit"
    doesn't flood history even when the cheapest row keeps being the same
    one across repeated poll ticks. */
 function checkResultsForPricing() {
+  /* Asked before looking for a row, as asking is also what sets right an address
+     the site left behind, results or none. */
+  const page = PH.location.shown();
+  const { run = "" } = page;
+  PH.runeless.mark(page);
+  const deals = PH.prices.markDeals();
   const row = PH.prices.cheapestRowOnPage();
   if (!row) return;
-  if (row.dataset.id === lastPricedRowId) return;
-  lastPricedRowId = row.dataset.id;
+  /* The same listing can come first in two searches, each with its own price to
+     note. Whether it is a deal may only be known once more rows or the rate are in. */
+  const seen = `${run} ${row.dataset.id} ${deals.get(row.dataset.id)?.at ?? ""}`;
+  if (seen === lastPricedRowId) return;
+  lastPricedRowId = seen;
   PH.bookmarks.notePriceIfMatch();
-  PH.saved.capturePendingPrice();
+  PH.find.notePrice();
 }
 
 function startPolling() {
@@ -213,15 +264,27 @@ function stopPolling() {
 async function boot() {
   LOG("starting on", window.location.href);
 
+  /* Nothing is drawn or measured before the styles are in. */
+  await PH.styled;
+
   await PH.store.migrateLegacyBookmarks();
 
   const settings = await PH.store.getSettings();
   tildeEnabled = settings.tildePrefix !== false;
 
-  await PH.saved.initPriceCapture();
-
   PH.panel.registerTab("bookmarks", (container) => PH.bookmarks.render(container));
   PH.panel.registerTab("saved", (container) => PH.saved.render(container));
+  PH.panel.registerTab("builds", (container) => PH.builds.render(container));
+
+    /* Ahead of the site's own fields: item text is no use in any of them. */
+  document.addEventListener("paste", (event) => {
+    if (!document.getElementById("ph-panel") || PH.location.current().version !== "2") return;
+    const listing = PH.find.pastedListing(event.clipboardData?.getData("text/plain"));
+    if (!listing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    PH.staging.open(listing);
+  }, true);
 
   const mounted = PH.panel.mount();
   if (!mounted) LOG("panel not mounted — the trade app isn't on this page");
@@ -261,10 +324,12 @@ async function boot() {
        storage — covers removing a listing from the Saved tab (in this tab
        or a different one) reverting the button on the search results tab
        it came from, if that tab still has the row on screen. */
-    if (changes.savedListings) PH.saved.syncSaveButtons();
+    /* A folder linked or unlinked can change which build the page's results save to. */
+    if (changes.savedListings || changes.solvedPinnedBuild || changes.folders || changes.trades) PH.saved.syncSaveButtons();
   });
 
   LOG("ready");
 }
 
 boot();
+

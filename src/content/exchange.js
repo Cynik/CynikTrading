@@ -40,15 +40,28 @@ PH.exchange = (() => {
     return new TextDecoder().decode(bytes);
   }
 
-  function serializeFolder(folder, trades) {
+  const searches = (trades) => trades.map((trade) => ({
+    tit: trade.title,
+    loc: `${trade.location.version}:${trade.location.type}:${trade.location.slug}`,
+    /* The worn item it is for, without the build, which a code doesn't carry. */
+    ...(trade.piece === null ? { pc: null } : trade.piece ? { pc: { slot: trade.piece.slot, set: trade.piece.set ?? undefined, name: trade.piece.name } } : {}),
+  }));
+
+  function serializeFolder(folder, trades, subs = []) {
     const payload = {
       icn: folder.icon ?? "",
       tit: folder.title,
       ver: folder.version ?? "1",
-      trs: trades.map((trade) => ({
-        tit: trade.title,
-        loc: `${trade.location.version}:${trade.location.type}:${trade.location.slug}`,
-      })),
+      trs: searches(trades),
+      ...(folder.color ? { col: folder.color } : {}),
+      ...(folder.rows ? { rws: folder.rows } : {}),
+      ...(folder.second ? { sc2: folder.second } : {}),
+      ...(folder.whole ? { sf: 1 } : {}),
+      ...(folder.font ? { fnt: folder.font } : {}),
+      /* Absent without sub-folders, so such a code reads as it always has. */
+      ...(subs.length ? { sub: subs.map((sub) => ({
+        tit: sub.folder.title, pc: sub.folder.piece ?? undefined, col: sub.folder.color, rws: sub.folder.rows ?? undefined, sc2: sub.folder.second ?? undefined, sf: sub.folder.whole ? 1 : undefined, fnt: sub.folder.font ?? undefined, trs: searches(sub.trades),
+      })) } : {}),
     };
     return `3:${encodeBase64(JSON.stringify(payload))}`;
   }
@@ -76,14 +89,21 @@ PH.exchange = (() => {
         return null;
       }
 
+      /* Looks end up in styles and class names, so only a plain word or color is taken. */
+      const look = (value) => (/^#?[\w-]+$/.test(value ?? "") ? value : null);
       const folder = {
         title: payload.tit,
         icon: payload.icn || null,
         version: formatVersion >= 3 ? (payload.ver ?? "1") : "1",
         archivedAt: null,
+        ...(look(payload.col) ? { color: payload.col } : {}),
+        ...(look(payload.rws) ? { rows: payload.rws } : {}),
+        ...(look(payload.sc2) ? { second: payload.sc2 } : {}),
+        ...(payload.sf ? { whole: true } : {}),
+        ...(look(payload.fnt) ? { font: payload.fnt } : {}),
       };
 
-      const trades = payload.trs.map((entry) => {
+      const readSearches = (entries) => entries.map((entry) => {
         let version, type, slug;
         if (formatVersion >= 3) {
           [version, type, slug] = String(entry.loc).split(":");
@@ -94,11 +114,17 @@ PH.exchange = (() => {
         return {
           title: entry.tit ?? "Untitled",
           completedAt: null,
+          ...(entry.pc === null ? { piece: null } : typeof entry.pc?.slot === "string" && typeof entry.pc.name === "string"
+            ? { piece: { slot: entry.pc.slot, set: Number(entry.pc.set) || null, name: entry.pc.name } } : {}),
           location: { version: version || "1", type, slug },
         };
       }).filter((t) => t.location.type && t.location.slug);
 
-      return { folder, trades };
+      const trades = readSearches(payload.trs);
+      const subs = (Array.isArray(payload.sub) ? payload.sub : [])
+        .filter((sub) => typeof sub?.tit === "string" && Array.isArray(sub.trs))
+        .map((sub) => ({ title: sub.tit, piece: sub.pc ?? null, color: look(sub.col), rows: look(sub.rws), second: look(sub.sc2), whole: Boolean(sub.sf), font: look(sub.fnt), trades: readSearches(sub.trs) }));
+      return subs.length ? { folder, trades, subs } : { folder, trades };
     } catch {
       return null;
     }
@@ -111,9 +137,14 @@ PH.exchange = (() => {
     const active = [];
     const archived = [];
 
-    for (const folder of folders) {
+    const nested = (folder) => Boolean(folder.parentId) && folders.some((f) => f.id === folder.parentId);
+    for (const folder of folders.filter((f) => !nested(f))) {
       const trades = await PH.store.getTrades(folder.id);
-      const code = serializeFolder(folder, trades);
+      const subs = [];
+      for (const sub of folders.filter((f) => f.parentId === folder.id)) {
+        subs.push({ folder: sub, trades: await PH.store.getTrades(sub.id) });
+      }
+      const code = serializeFolder(folder, trades, subs);
       (folder.archivedAt ? archived : active).push(code);
     }
 
@@ -141,7 +172,7 @@ PH.exchange = (() => {
     let restored = 0;
     let skipped = 0;
 
-    const [activeSection = "", archivedSection = ""] = text.split(SECTION_DELIMITER);
+    const [activeSection = "", archivedSection = ""] = text.replace(/\r\n?/g, "\n").split(SECTION_DELIMITER);
 
     const sections = [
       { codes: activeSection.split(LINE_DELIMITER).filter(Boolean), archivedAt: null },
@@ -163,10 +194,16 @@ PH.exchange = (() => {
     return { restored, skipped };
   }
 
-  async function importFolder({ folder, trades }, { archivedAt = null } = {}) {
+  async function importFolder({ folder, trades, subs = [] }, { archivedAt = null } = {}) {
     const saved = await PH.store.saveFolder({ ...folder, archivedAt });
-    const withIds = trades.map((t) => ({ ...t, id: PH.store.newId() }));
-    await PH.store.replaceTrades(saved.id, withIds);
+    const withIds = (list) => list.map((t) => ({ ...t, id: PH.store.newId() }));
+    await PH.store.replaceTrades(saved.id, withIds(trades));
+    for (const sub of subs) {
+      const inner = await PH.store.saveFolder({
+        title: sub.title, version: saved.version, piece: sub.piece, color: sub.color, rows: sub.rows, second: sub.second, whole: sub.whole, font: sub.font, parentId: saved.id,
+      });
+      await PH.store.replaceTrades(inner.id, withIds(sub.trades));
+    }
     return saved;
   }
 

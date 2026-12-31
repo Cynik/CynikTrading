@@ -15,11 +15,24 @@
 window.PH = window.PH || {};
 
 PH.location = (() => {
-  const BASE = "https://www.pathofexile.com";
+  const BASE = /^https:\/\/(www\.)?pathofexile2?\.com$/.test(window.location?.origin || "")
+    ? window.location.origin
+    : "https://www.pathofexile.com";
   const REALMS = ["xbox", "sony", "poe2"];
 
-  function parseVersion(firstSegment) {
-    return firstSegment === "trade2" ? "2" : "1";
+  /* pathofexile2.com serves PoE 2 under plain "/trade/search/poe2/..." (and
+     "/api/trade/"), while pathofexile.com uses "/trade2/...". A "poe2" realm
+     segment or the pathofexile2.com host therefore also means PoE 2. */
+  const ON_POE2_HOST = /(^|\.)pathofexile2\.com$/.test(window.location?.hostname || "");
+
+  function parseVersion(firstSegment, realm) {
+    return firstSegment === "trade2" || realm === "poe2" ? "2" : "1";
+  }
+
+  /* The path/API segment for a game: "trade2" on pathofexile.com, but plain
+     "trade" on pathofexile2.com, which is PoE 2 only. */
+  function tradeBase(version) {
+    return version === "2" && !ON_POE2_HOST ? "trade2" : "trade";
   }
 
   /* A malformed percent-encoding in the URL would otherwise throw straight
@@ -49,7 +62,7 @@ PH.location = (() => {
     }
 
     return {
-      version: parseVersion(versionPart),
+      version: parseVersion(versionPart, REALMS.includes(parts[2]) ? parts[2] : null),
       type: type || null,
       league: league ? decodeSegment(league) : null,
       slug: slug || null,
@@ -57,7 +70,29 @@ PH.location = (() => {
     };
   }
 
-  const current = () => parsePath(window.location.pathname);
+  const current = () => {
+    const loc = parsePath(window.location.pathname);
+    if (ON_POE2_HOST) loc.version = "2";
+    return loc;
+  };
+
+  /* The search the results on the page came from, in the form of current(),
+     with `run` naming the one time it was run. The address can say something
+     else: it follows the filters as they are edited, and can be left behind by
+     a search. The page's app is asked, and where it has no answer the address
+     stands. */
+  function shown() {
+    const at = current();
+    if (at.version !== "2" || at.type !== "search" || !window.document?.dispatchEvent) return at;
+    let told = null;
+    const hear = ({ detail }) => { try { told = JSON.parse(detail); } catch { /* no answer */ } };
+    document.addEventListener("ph-search", hear);
+    document.dispatchEvent(new CustomEvent("ph-ask-search"));
+    document.removeEventListener("ph-search", hear);
+    if (!told) return at;
+    const league = told.league && (REALMS.includes(told.realm) ? `${told.realm}/${told.league}` : told.league);
+    return { ...at, slug: told.slug, league: league ?? at.league, run: told.run };
+  }
 
   function parseUrl(url) {
     try {
@@ -81,7 +116,7 @@ PH.location = (() => {
 
   function buildUrl(location, league, { live = false } = {}) {
     if (!league || !location?.type || !location?.slug) return null;
-    const base = location.version === "2" ? "trade2" : "trade";
+    const base = tradeBase(location.version);
     const url = [BASE, base, location.type, encodeSegment(league), location.slug].join("/");
     return live ? `${url}/live` : url;
   }
@@ -96,22 +131,84 @@ PH.location = (() => {
        2. the league of the page you're looking at right now
        3. the last league we saw you browsing for that game
 
+     Either of the last two gives way to a league still running once it has
+     ended, as the site refuses every search in one.
+
      Anything left over means we genuinely don't know — the link renders
      disabled rather than sending you somewhere broken.
      ---------------------------------------------------------------------- */
-  function resolveLeague(location, { pageLocation, lastSeenLeagues }) {
+  function resolveLeague(location, context) {
     if (location.league) return location.league;
-    if (pageLocation?.league && pageLocation.version === location.version) {
-      return pageLocation.league;
+    const { pageLocation, lastSeenLeagues } = context;
+    const league = pageLocation?.league && pageLocation.version === location.version
+      ? pageLocation.league : lastSeenLeagues?.[location.version];
+    return league ? stillRunning(location.version, league, context) : null;
+  }
+
+  /* The leagues the trade site is running, by game, so a search saved in one
+     that has ended opens where there is still something to find. Read from the
+     page's own list, and kept for a day for the pages of the other game.
+     Unread, the saved league stands. */
+  const LEAGUES_KEY = "ph.leaguesRunning";
+  const DAY = 24 * 60 * 60 * 1000;
+  let onPage = null;
+  let askAgain = 0; // when the page may be asked next, its list arriving late
+  let asked = 0;
+  function leaguesOf(version) {
+    if (!window.document) return null;
+    if (current().version === version) return onPage ?? askPage(version);
+    try {
+      const kept = JSON.parse(localStorage.getItem(LEAGUES_KEY))?.[version];
+      return kept && Date.now() - kept.at < DAY ? kept.ids : null;
+    } catch {
+      return null;
     }
-    return lastSeenLeagues?.[location.version] ?? null;
+  }
+  function askPage(version) {
+    if (Date.now() < askAgain || asked >= 10) return null;
+    asked += 1;
+    const hear = ({ detail }) => {
+      const ids = JSON.parse(detail).filter((l) => l.realm === (version === "2" ? "poe2" : "pc")).map((l) => l.id);
+      if (ids.length) onPage = ids;
+    };
+    document.addEventListener("ph-leagues", hear);
+    document.dispatchEvent(new CustomEvent("ph-ask-leagues"));
+    document.removeEventListener("ph-leagues", hear);
+    if (!onPage) {
+      askAgain = Date.now() + 3000;
+      setTimeout(() => { if (!onPage && askPage(version)) PH.panel.refresh(); }, 3100);
+      return null;
+    }
+    let kept = {};
+    try { kept = JSON.parse(localStorage.getItem(LEAGUES_KEY)) ?? {}; } catch { /* started over */ }
+    localStorage.setItem(LEAGUES_KEY, JSON.stringify({ ...kept, [version]: { at: Date.now(), ids: onPage } }));
+    return onPage;
+  }
+
+  /* The league a saved search opens in: its own while that runs, else the
+     page's, the last one seen or the site's first, hardcore staying hardcore. */
+  function openLeague(location, saved, context) {
+    return saved ? stillRunning(location?.version, saved, context) : resolveLeague(location ?? {}, context);
+  }
+
+  function stillRunning(version, saved, context) {
+    /* A console realm has leagues of its own, which the list says nothing about. */
+    const ids = version && !/^(xbox|sony)\//.test(saved) ? leaguesOf(version) : null;
+    const bare = (league) => displayLeague(league);
+    if (!ids || ids.includes(bare(saved))) return saved;
+    const hard = (league) => /^(HC |Hardcore)/.test(bare(league));
+    const fits = (league) => league && ids.includes(bare(league)) && hard(league) === hard(saved);
+    const page = context?.pageLocation?.version === version ? context.pageLocation.league : null;
+    const next = [page, context?.lastSeenLeagues?.[version]].find(fits)
+      ?? ids.find((id) => hard(id) === hard(saved)) ?? ids[0];
+    const realm = saved.slice(0, saved.length - bare(saved).length);
+    return next.startsWith(realm) ? next : realm + next;
   }
 
   /* league's own "poe2/Standard"/"xbox/Legion" shape (see parsePath above)
      is what buildUrl/the trade-search API both need — the realm segment is
      load-bearing there, not decoration. Showing that same string to a
-     person reads as a stray "poe2/" prefix on the league name, though (a
-     real report), so this strips it back off for anywhere the league is
+     person reads as a stray "poe2/" prefix on the league name, though, so this strips it back off for anywhere the league is
      just being displayed, never for a value headed into a URL or API
      call. */
   function displayLeague(league) {
@@ -137,9 +234,8 @@ PH.location = (() => {
      a search is (re-)submitted — clicking "Search" or "Activate Live
      Search" again, even with every filter unchanged, swaps the URL to a
      different slug. A bookmark keyed on the old slug string then silently
-     stops matching that page at all (a real report: a trade's price
-     history just stopped advancing after the user re-ran the search it was
-     tracking). Comparing the *decoded* content instead of the raw string
+     stops matching that page at all, and its price
+     history stops advancing. Comparing the *decoded* content instead of the raw string
      tells the two apart correctly: still the same query vs. actually a
      different one, rather than guessing from navigation timing.
      ---------------------------------------------------------------------- */
@@ -194,6 +290,47 @@ PH.location = (() => {
       aKeys.every((k) => deepEqual(a[k], b[k]));
   }
 
+  /* The trade site rewrites a search's address as it loads it, dropping
+     settings that change nothing: "disabled": false and an empty "value".
+     Both forms are the same search, so strip those before comparing. */
+  function normalizeQuery(node) {
+    if (Array.isArray(node)) return node.map(normalizeQuery);
+    if (typeof node !== "object" || node == null) return node;
+    const out = {};
+    for (const [key, raw] of Object.entries(node)) {
+      const value = normalizeQuery(raw);
+      if (key === "disabled" && value === false) continue;
+      /* A typed name is searched without its "~" (see page-search.js). */
+      if (key === "term" && typeof value === "string") { out.term = value.replace(/^~\s*/, ""); continue; }
+      if (key === "value" && value && typeof value === "object" && !Object.keys(value).length) continue;
+      out[key] = value;
+    }
+    return out;
+  }
+
+  /* A search asking for any kind of a modifier, as a group of its plain filter
+     and those for its fractured, desecrated and crafted versions, is the search
+     by the plain one alone, which counts them all. Filters in a group have no
+     order that matters. */
+  function plainQuery(query) {
+    if (!Array.isArray(query?.stats)) return query;
+    const statOf = (id) => id.slice(id.indexOf(".") + 1);
+    const only = (filters) => filters.filter((f) => !/^(fractured|desecrated|crafted)\./.test(f.id)
+      || !filters.some((other) => other.id === `explicit.${statOf(f.id)}` && deepEqual({ ...other, id: "" }, { ...f, id: "" })));
+    const every = [];
+    const groups = [];
+    for (const group of query.stats) {
+      const filters = group.filters ?? [];
+      const either = group.type === "count" && group.value?.min === 1 && group.value.max == null;
+      const kept = either || group.type === "not" || group.type === "weight" ? only(filters) : filters;
+      if (group.type === "and" && !group.disabled) every.push(...kept);
+      else if (either && !group.disabled && kept.length === 1 && filters.length > 1) every.push(...kept);
+      else groups.push({ ...group, filters: kept });
+    }
+    const sorted = (filters) => [...filters].sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
+    return { ...query, stats: [{ type: "and", filters: sorted(every) }, ...groups.map((g) => ({ ...g, filters: sorted(g.filters) }))] };
+  }
+
   /* Whether two search slugs are the same underlying query even though the
      raw ID strings differ. Exact string equality is checked first (the
      common case, and the only thing that works for an opaque PoE1/exchange
@@ -203,11 +340,11 @@ PH.location = (() => {
     if (!slugA || !slugB) return false;
     if (slugA === slugB) return true;
     const [a, b] = await Promise.all([decodeSearchQuery(slugA), decodeSearchQuery(slugB)]);
-    return a != null && b != null && deepEqual(a, b);
+    return a != null && b != null && deepEqual(plainQuery(normalizeQuery(a)), plainQuery(normalizeQuery(b)));
   }
 
   return {
-    current, parsePath, parseUrl, buildUrl, resolveLeague, displayLeague,
-    decodeSearchQuery, searchQueriesMatch,
+    current, shown, parsePath, parseUrl, buildUrl, resolveLeague, openLeague, displayLeague,
+    searchQueriesMatch, readQuery: decodeSearchQuery,
   };
 })();

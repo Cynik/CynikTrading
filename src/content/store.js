@@ -6,9 +6,11 @@
 
      folders      [ { id, title, icon, version, archivedAt, totalCostHistory? } ]
                     totalCostHistory is [ { amount, currency: "chaos",
-                    capturedAt } ], same shape and rolling-history mechanics
-                    (oldest first, capped, same-value dedup) as a trade's
-                    priceHistory — see PH.store.pushFolderTotalCost. It's the
+                    parts, capturedAt } ], oldest first and capped like a
+                    trade's priceHistory. parts is what the total was made of,
+                    { "<tradeId>": [ amount, currency, slot? ] }, so that it
+                    moves only when a price does; of those with one slot only
+                    the cheapest counts — see nextTotals below. It's the
                     sum of every trade's own latest price, refreshed only
                     when the folder is opened (PH.bookmarks.renderTrades)
                     and read as-is everywhere else, including collapsed, so
@@ -18,8 +20,11 @@
                     at least once since this existed, and never gains an
                     entry for an open that found nothing priced.
      trades       { "<folderId>": [ { id, title, completedAt, location,
-                                       priceHistory? } ] }
-                    priceHistory is [ { amount, currency, capturedAt } ],
+                                       priceHistory?, piece?, repointedAt? } ] }
+                    piece is the worn item the search is for, { key, slot, set,
+                    name, art }, key being its build's; null once unlinked by
+                    hand — see PH.find.wornFor and bookmarkedFor.
+                    priceHistory is [ { amount, currency, capturedAt, deal? } ],
                     oldest first, capped at 5 — the cheapest listing on the
                     page each time this trade's search was observed: at
                     save, at repoint (which resets the history — the old
@@ -83,13 +88,7 @@
                     generically (see itemRarity in saved.js) — "unique",
                     "currency", and "magic" confirmed against real rows;
                     "rare"/"normal" inferred from that same pattern, not
-                    independently seen. Drives two things: rebuildSearch
-                    skips the broken name/type fields for magic/rare (see
-                    the long comment there — a magic/rare item's single
-                    header line mixes rolled affix words into what would
-                    be `type`, which isn't a real base type GGG's trade
-                    API recognizes) in favor of a type_filters.rarity
-                    filter instead, and the Saved tab's auto-grouping
+                    independently seen. Drives the Saved tab's auto-grouping
                     groups magic/rare listings by type alone rather than
                     by full title. Listings saved before this existed are
                     just never grouped/searched with rarity in mind.
@@ -100,29 +99,16 @@
                     implicit(s) still show and still end up in mods same as
                     any other listing. Shown as its own badge on the
                     listing alongside the mods list (not instead of it —
-                    mods may be empty, one implicit, or several), and adds
-                    the misc_filters.identified:"false" filter to "Search
-                    this exact item"'s request so an identified copy of the
-                    same base doesn't creep back into results that would
-                    otherwise be name/type-only. Listings saved before this
-                    existed are just never treated as unidentified, even if
-                    they were.
+                    mods may be empty, one implicit, or several). Listings
+                    saved without it are never treated as unidentified.
                     corrupted is true if GGG showed a plain "Corrupted" line
                     on the item at save time (see isCorrupted in saved.js) —
                     a critical identifier, since a corrupted item never
                     rerolls and rules out most crafting, so it's shown as
                     its own centered line (not folded into the unidentified
                     badge's styling) matching where GGG's own popup shows
-                    it, and adds misc_filters.corrupted:"true" to "Search
-                    this exact item"'s request for the same reason
-                    unidentified adds its own identified filter above —
-                    without it, an otherwise-identical uncorrupted item can
-                    outrank the real corrupted listing on price and get
-                    captured as if it were the same item (see
-                    capturePendingPrice's seller check below for the second,
-                    independent guard against exactly that). Listings saved
-                    before this existed are just never flagged as
-                    corrupted, even if they were.
+                    it. Listings saved without it are never flagged as
+                    corrupted.
                     icon is the item's own artwork <img src> (web.poecdn.com),
                     priceIcon the currency image's own <img src> from GGG's
                     CDN — both captured at save time since a saved listing
@@ -132,32 +118,18 @@
                     posted (parsed from the row's own "listed X ago" text —
                     see parseListedAgo in saved.js — so it's only as precise
                     as that text's unit), separate from savedAt (when you
-                    clicked Save Listing). Set at save time, and refreshed
-                    (see updateSavedListingSnapshot) every time "Search this
-                    exact item" finds real results, the same visit it
-                    captures a fresh price — the original listing isn't
-                    necessarily still the cheapest match by then (relisted,
-                    undercut, time passed), so this keeps "listed X ago"
-                    honest instead of frozen at whatever it read at save
-                    time. The rest of the snapshot (mods, properties,
-                    rarity, icon, sourceId, ...) refreshes the same way and
-                    for the same reason — a re-search re-reads the whole row,
-                    not just its price, so e.g. a newly-added property field
-                    or a corrected mod-parsing bug shows up on next search
-                    instead of only on a fresh manual re-save. Listings saved
-                    before listedAt existed fall back to showing savedAt
-                    instead.
+                    clicked Save Listing). Set at save time. Listings saved
+                    without listedAt fall back to showing savedAt instead.
                     sourceId is the result row's own data-id, GGG's id for
                     that specific listing — lets PH.saved.syncSaveButtons
                     recognize "already saved" if the same search turns up
                     the same listing again; listings saved before this
                     existed just never match. name/type are the item's
                     flavour name and base type kept apart
-                    (not joined like the display title), for "Search this
-                    exact item"'s query.name/query.type. mods is
+                    (not joined like the display title). mods is
                     [ { id, text, value, kind?, range?, affix? } ] — id is
                     the stat's own internal id from its data-field
-                    attribute, for that same feature's stat filters;
+                    attribute;
                     listings saved before that existed just have plain
                     strings instead. kind ("implicit"/"explicit"/"pseudo",
                     the last being GGG's own computed "total" summary
@@ -184,29 +156,19 @@
                     mechanics as a bookmark trade's own priceHistory (see
                     PH.store.pushTradePrice) — seeded with the price
                     captured at save time, and appended to whenever
-                    "Search this exact item" finds real results (see
-                    PH.saved.capturePendingPrice and the poll loop in
-                    main.js); a same-price recheck refreshes the latest
+                    the listing shows up again at
+                    another price; a same-price recheck refreshes the latest
                     entry's timestamp rather than taking a slot, so it
                     genuinely only grows on an actual price change.
                     Listings saved before this existed just have no history
                     — the plain `price` string is still shown as a fallback.
-                    noResultsFound? is true once "Search this exact item"
-                    comes back with zero results — see setListingNoResults —
-                    and drives an inline "remove this?" prompt on the
-                    listing's own row in every tab currently showing it
-                    (not a one-shot cross-tab handoff like
-                    pendingPriceCapture below, since more than one tab can
-                    have this listing's row on screen at once — the results
-                    tab the search itself just opened, and whichever tab
-                    the click came from). Cleared back to unset on either
-                    "Cancel" or the listing being deleted.
      savedGroups  [ { id, title } ]  manual groups in the Saved tab —
                     created by dragging one listing onto another (see
                     PH.saved's drag handlers), a listing's own groupId
                     references one of these. Deliberately separate from
-                    automatic grouping (same title for most rarities, same
-                    icon for magic/rare — see groupKeyFor in saved.js,
+                    automatic grouping (by icon for a unique, by category for
+                    magic, rare and normal, otherwise by title — see
+                    autoGroupKey in saved.js,
                     which needs no persisted state since it's recomputed
                     every render): a manual group is a real, named,
                     user-made thing, so it gets real identity here the
@@ -216,26 +178,14 @@
                     promotes it into one of these (see PH.saved's rename
                     handler) rather than being a no-op, since there'd
                     otherwise be nothing to attach the new name to.
-     pendingPriceCapture  string | null   a saved listing's id — a short-
-                    lived handoff from "Search this exact item" to the
-                    fresh tab it opens, since that tab has no other way to
-                    know which listing to record a price observation
-                    against. Read once by the receiving tab's
-                    PH.saved.initPriceCapture on boot, then immediately
-                    cleared, so a tab that was already open can't also
-                    pick it up.
-     tradeSearchCooldown  number | null   epoch ms; PH.saved.searchTrade
-                    (Saved listings' "Search this exact item") refuses to call
-                    GGG's trade API again before this time, per whatever
-                    the API's own x-rate-limit-* response headers most
-                    recently said our budget was. Written by searchTrade
-                    from its own response and by the service worker from
+     tradeSearchCooldown  number | null   epoch ms until which searches should
+                    wait, written by the service worker from
                     every trade search response it observes.
      tradeFetchCooldown  number | null   same shape as tradeSearchCooldown,
                     for /api/trade/fetch — a separate, tighter budget that a
                     results page spends loading its listings. Written by the
                     service worker from observed /fetch responses; shown as
-                    a countdown on the rate-limit pill.
+                    a countdown in the rate limit box.
      tradeRateState  { search, fetch }  each null or { policy, entries,
                     recordedAt } — the latest x-rate-limit-* reading for
                     that endpoint, parsed by the service worker from the
@@ -288,7 +238,7 @@ PH.store = (() => {
     trades: {},
     savedListings: [],
     savedGroups: [],
-    pendingPriceCapture: null,
+    savedFolderOrder: [],
     tradeSearchCooldown: null,
     tradeFetchCooldown: null,
     tradeRateState: { search: null, fetch: null },
@@ -396,6 +346,39 @@ PH.store = (() => {
 
   /* ---------------------------------------------------------------- folders */
 
+  /* Gives many folders their colors or fonts in one write: `looks` is by
+     folder id. Returns what they had, in the same shape. */
+  async function setFolderLooks(looks) {
+    return withLock(async () => {
+      const { folders } = await readAll();
+      const before = {};
+      for (const folder of folders) {
+        const look = looks[folder.id];
+        if (!look) continue;
+        before[folder.id] = Object.fromEntries(Object.keys(look).map((key) => [key, folder[key]]));
+        Object.assign(folder, look);
+      }
+      await PH.browserAPI.storage.local.set({ folders });
+      return before;
+    });
+  }
+
+  /* The same for Saved folders. */
+  async function setGroupLooks(looks) {
+    return withLock(async () => {
+      const { savedGroups } = await readAll();
+      const before = {};
+      for (const group of savedGroups ?? []) {
+        const look = looks[group.id];
+        if (!look) continue;
+        before[group.id] = Object.fromEntries(Object.keys(look).map((key) => [key, group[key]]));
+        Object.assign(group, look);
+      }
+      await PH.browserAPI.storage.local.set({ savedGroups: savedGroups ?? [] });
+      return before;
+    });
+  }
+
   async function getFolders() {
     return (await readAll()).folders;
   }
@@ -423,12 +406,20 @@ PH.store = (() => {
     });
   }
 
-  async function deleteFolder(folderId) {
+  /* Several at once are one deletion, and one undo. */
+  async function deleteFolder(...ids) {
     return withLock(async () => {
       const { folders, trades } = await readAll();
-      delete trades[folderId];
+      const entries = folders.map((folder, index) => ({ kind: "folder", title: folder.title, folder, index, items: trades[folder.id] ?? [],
+        /* Its sub-folders go, and come back, with it. */
+        subs: folders.filter((f) => f.parentId === folder.id).map((f) => ({ folder: f, items: trades[f.id] ?? [] })) }))
+        .filter(({ folder }) => ids.includes(folder.id));
+      if (!entries.length) return;
+      await toTrash(entries);
+      const gone = new Set(entries.flatMap(({ folder, subs }) => [folder.id, ...subs.map((sub) => sub.folder.id)]));
+      for (const id of gone) delete trades[id];
       await PH.browserAPI.storage.local.set({
-        folders: folders.filter((f) => f.id !== folderId),
+        folders: folders.filter((f) => !gone.has(f.id)),
         trades,
       });
     });
@@ -512,33 +503,74 @@ PH.store = (() => {
 
   async function deleteTrade(folderId, tradeId) {
     return withLock(async () => {
-      const { trades } = await readAll();
-      trades[folderId] = (trades[folderId] ?? []).filter((t) => t.id !== tradeId);
+      const { folders, trades } = await readAll();
+      const list = trades[folderId] ?? [];
+      const index = list.findIndex((t) => t.id === tradeId);
+      if (index === -1) return;
+      const folder = folders.find((f) => f.id === folderId);
+      await toTrash([{ kind: "trade", title: list[index].title, folder, index, item: list[index] }]);
+      trades[folderId] = list.filter((t) => t.id !== tradeId);
       await PH.browserAPI.storage.local.set({ trades });
     });
   }
 
   const PRICE_HISTORY_MAX = 5;
-  /* A repeat visit within this window that finds the SAME price doesn't earn
-     its own slot — it just refreshes the latest entry's timestamp. With only
-     PRICE_HISTORY_MAX slots, uneventful re-checks would otherwise crowd out
-     an actual price change; this keeps the history meaningful (real changes)
-     rather than a log of "still 7c" several times over. */
-  const PRICE_DEDUP_MS = 3 * 60 * 60 * 1000;
-
-  /* Shared by pushTradePrice and pushFolderTotalCost: appends entry onto a
-     rolling history, capped at PRICE_HISTORY_MAX, collapsing a same-value
-     recheck within PRICE_DEDUP_MS into a timestamp refresh on the latest
-     entry instead of its own slot. */
+  /* Used by pushTradePrice and saved listings: appends entry onto a rolling
+     history, capped at PRICE_HISTORY_MAX. Only a change of price earns
+     a slot; the same price found again moves the latest entry's time on, and
+     takes the place of any repeats before it. */
   function nextPriceHistory(history, entry) {
-    const latest = history.at(-1);
-    const samePrice = latest && latest.amount === entry.amount && latest.currency === entry.currency;
-    const recent = latest && new Date(entry.capturedAt) - new Date(latest.capturedAt) < PRICE_DEDUP_MS;
-
-    return samePrice && recent
-      ? [...history.slice(0, -1), entry]
-      : [...history, entry].slice(-PRICE_HISTORY_MAX);
+    const same = (e) => e.amount === entry.amount && e.currency === entry.currency;
+    return [...history.slice(0, history.findLastIndex((e) => !same(e)) + 1), entry].slice(-PRICE_HISTORY_MAX);
   }
+
+  /* `alike` is the slot a search is for: of those for one slot, only the
+     cheapest will be bought. */
+  const partOf = ([amount, currency], alike) => (alike ? [amount, currency, alike] : [amount, currency]);
+  const partsFrom = (items) => Object.fromEntries(items.map(({ id, price, alike }) => [id, partOf([price.amount, price.currency], alike)]));
+
+  /* The prices that count into a total, by search or, for a slot, by the slot.
+     One that can't be converted stands by itself. */
+  function countedParts(parts) {
+    const counted = new Map();
+    const worth = ([amount, currency]) => PH.prices?.toChaosEquivalent?.({ amount, currency }) ?? null;
+    for (const [id, part] of Object.entries(parts)) {
+      const [amount, currency, alike] = part;
+      const value = alike ? worth(part) : null;
+      const key = value == null ? id : `slot ${alike}`;
+      const had = counted.get(key);
+      if (!had || value < worth(had)) counted.set(key, [amount, currency]);
+    }
+    return counted;
+  }
+
+  /* A total's history once it is made of `items`, [ { id, price, first, since, alike } ].
+     Only a price that moved earns a slot. What was added or taken out since is
+     put in or taken out of the earlier totals too, at the first price known for
+     it, so each says what the same things cost then. `first` marks a price
+     with none before it, and `since` is when a search was pointed elsewhere: an
+     earlier price under that id was for something else. Entries from before
+     parts were kept can't say why they differ, so they go. */
+  function nextTotals(history, items, entry) {
+    const parts = partsFrom(items);
+    const comparable = (old, { id, first, since }) => !first && !(since && old.capturedAt < since) && old.parts[id];
+    const totals = [{ ...entry, parts }];
+    for (const old of history.filter((e) => e.parts).reverse()) {
+      const later = totals[0].parts;
+      const then = Object.fromEntries(items.map((item) => [item.id, partOf(comparable(old, item) || later[item.id], item.alike)]));
+      const [was, now] = [countedParts(then), countedParts(later)];
+      const moved = [...now].some(([key, [amount, currency]]) => was.get(key)?.[0] !== amount || was.get(key)?.[1] !== currency);
+      if (moved) totals.unshift({ ...old, parts: then });
+    }
+    return totals.slice(-PRICE_HISTORY_MAX);
+  }
+
+  /* Whether two histories are of the same prices, whenever they were read. The
+     order of the parts says nothing: storage hands keys back in its own. */
+  const sameTotals = (a, b) => {
+    const prices = (history) => JSON.stringify(history.map((e) => e.parts && Object.entries(e.parts).sort(([x], [y]) => (x < y ? -1 : 1))));
+    return prices(a) === prices(b);
+  };
 
   /* Appends one price observation onto a trade's rolling history — used when
      auto-detecting a visit to a bookmarked search (main.js's poll loop calls
@@ -560,19 +592,17 @@ PH.store = (() => {
     });
   }
 
-  /* Appends one Total Cost observation onto a folder's own rolling history —
-     called only when the folder is opened and its total recomputed
-     (PH.bookmarks.renderTrades), not on a timer, so the dedup window mostly
-     guards against opening/closing the same folder in quick succession
-     without anything actually having changed. */
-  async function pushFolderTotalCost(folderId, entry) {
+  /* Brings a folder's Total Cost history up to what it is made of now — called
+     only when the folder is opened and its total recomputed
+     (PH.bookmarks.renderTrades), not on a timer. */
+  async function pushFolderTotalCost(folderId, items, entry) {
     return withLock(async () => {
       const { folders } = await readAll();
       const i = folders.findIndex((f) => f.id === folderId);
       if (i === -1) return;
 
       const history = folders[i].totalCostHistory ?? [];
-      folders[i] = { ...folders[i], totalCostHistory: nextPriceHistory(history, entry) };
+      folders[i] = { ...folders[i], totalCostHistory: nextTotals(history, items, entry) };
       await PH.browserAPI.storage.local.set({ folders });
     });
   }
@@ -591,23 +621,20 @@ PH.store = (() => {
      be stale relative to the live trades: renderTrades' own debounced
      Total Cost push (TOTAL_COST_PUSH_DEBOUNCE_MS, up to 4s out) can still
      be in flight when this runs, and if it landed after a reset that kept
-     the old stale entry, it appended a second, *different* entry right
-     back — a real, reported bug where "Reset Total Cost trend" appeared to
-     do nothing, since the trend it just cleared reappeared moments later.
-     Keeping the live total here instead means even a stale pending push
-     resolves to the exact same amount, which nextPriceHistory's own dedup
-     (see pushFolderTotalCost) collapses into a timestamp refresh on this
-     same entry rather than a new slot.
+     the old stale entry, it would append a second, *different* entry right
+     back, and the trend just cleared would reappear moments later.
+     The entry kept here has the parts it is made of, `items`, so a push of the
+     same prices takes its place and a later price change is measured from it.
 
      The trades underneath, and their own price histories, are untouched. */
-  async function clearFolderTotalCost(folderId, currentTotal) {
+  async function clearFolderTotalCost(folderId, currentTotal, items) {
     return withLock(async () => {
       const { folders } = await readAll();
       const i = folders.findIndex((f) => f.id === folderId);
       if (i === -1) return;
 
       const kept = currentTotal != null
-        ? [{ amount: currentTotal, currency: "chaos", capturedAt: new Date().toISOString() }]
+        ? [{ amount: currentTotal, currency: "chaos", parts: partsFrom(items), capturedAt: new Date().toISOString() }]
         : [];
       folders[i] = { ...folders[i], totalCostHistory: kept };
       await PH.browserAPI.storage.local.set({ folders });
@@ -624,12 +651,15 @@ PH.store = (() => {
   async function clearFolderPriceHistory(folderId) {
     return withLock(async () => {
       const { trades, folders } = await readAll();
-      const list = trades[folderId] ?? [];
-      trades[folderId] = list.map((t) => {
-        const next = { ...t, priceHistory: [] };
-        delete next.priceAtSave;
-        return next;
-      });
+      /* The sub-folders' searches count into the total, so go with it. */
+      for (const id of [folderId, ...folders.filter((f) => f.parentId === folderId).map((f) => f.id)]) {
+        if (!trades[id]) continue;
+        trades[id] = trades[id].map((t) => {
+          const next = { ...t, priceHistory: [] };
+          delete next.priceAtSave;
+          return next;
+        });
+      }
 
       const i = folders.findIndex((f) => f.id === folderId);
       if (i !== -1) folders[i] = { ...folders[i], totalCostHistory: [] };
@@ -647,6 +677,57 @@ PH.store = (() => {
       if (reordered.length !== list.length) return;
       trades[folderId] = reordered;
       await PH.browserAPI.storage.local.set({ trades });
+    });
+  }
+
+  /* Puts a folder's own searches for one slot into its sub-folder for that slot,
+     made once there are two of them. With `only`, a sub-folder already there
+     takes that search alone: the others were left outside it by hand. Returns
+     the sub-folder, or null if nothing moved. */
+  async function gatherSlot(folderId, { same, title, only = null }) {
+    return withLock(async () => {
+      const { folders, trades } = await readAll();
+      const direct = trades[folderId] ?? [];
+      const alike = direct.filter((t) => t.piece && same(t.piece, t));
+      let into = folders.find((f) => f.parentId === folderId && f.piece && same(f.piece));
+      const moving = into && only ? alike.filter((t) => t.id === only) : alike;
+      if (!moving.length || (!into && moving.length < 2)) return null;
+      if (!into) {
+        const { slot, set, name, art } = moving[0].piece;
+        into = { id: newId(), title: title(moving, folders.filter((f) => f.parentId === folderId)), version: "2", parentId: folderId,
+          piece: { slot, set: set ?? null, name, art: art ?? null }, archivedAt: null };
+        folders.push(into);
+      }
+      trades[folderId] = direct.filter((t) => !moving.includes(t));
+      trades[into.id] = [...(trades[into.id] ?? []), ...moving];
+      await PH.browserAPI.storage.local.set({ folders, trades });
+      return into;
+    });
+  }
+
+  /* Moves one trade, whole (price history included), from one folder to
+     another. `idsInTargetOrder` is the target folder's full order with the
+     moved trade in place; when it's missing or doesn't match what's stored,
+     the trade goes on the end instead. Returns true if anything was saved. */
+  async function moveTrade(fromFolderId, toFolderId, tradeId, idsInTargetOrder) {
+    if (fromFolderId === toFolderId) return false;
+    return withLock(async () => {
+      const { folders, trades } = await readAll();
+      if (!folders.some((f) => f.id === toFolderId)) return false;
+      const source = trades[fromFolderId] ?? [];
+      const trade = source.find((t) => t.id === tradeId);
+      if (!trade) return false;
+
+      const target = [...(trades[toFolderId] ?? []), trade];
+      const byId = new Map(target.map((t) => [t.id, t]));
+      const ordered = (idsInTargetOrder ?? []).map((id) => byId.get(id)).filter(Boolean);
+
+      trades[fromFolderId] = source.filter((t) => t.id !== tradeId);
+      trades[toFolderId] = ordered.length === target.length && new Set(ordered).size === target.length
+        ? ordered
+        : target;
+      await PH.browserAPI.storage.local.set({ trades });
+      return true;
     });
   }
 
@@ -703,32 +784,203 @@ PH.store = (() => {
     await deleteSavedListings([id]);
   }
 
-  /* Used by "Clear all" and "Clear selected" — one storage write for
+  /* Puts the listings in `ids` in that order, in the places they already take
+     among all the saved ones. */
+  async function orderSavedListings(ids) {
+    return withLock(async () => {
+      const { savedListings } = await readAll();
+      const byId = new Map(savedListings.map((l) => [l.id, l]));
+      const moving = ids.map((id) => byId.get(id)).filter(Boolean);
+      const taken = new Set(moving);
+      let next = 0;
+      await PH.browserAPI.storage.local.set({
+        savedListings: savedListings.map((l) => (taken.has(l) ? moving[next++] : l)),
+      });
+    });
+  }
+
+  /* Used by "Delete all" and "Delete selected" — one storage write for
      however many listings, rather than one per listing. Also dismantles
      any manual group left with fewer than 2 members once these are gone
      — a group of exactly one is never really a group (buildGroups in
      saved.js already refuses to render one as one), so a delete that
      drops one to 1 clears that survivor's own groupId too, not just a
      group left at 0. */
-  async function deleteSavedListings(ids) {
+  async function deleteSavedListings(ids, { folder = null } = {}) {
     return withLock(async () => {
       const idSet = new Set(ids);
       const { savedListings, savedGroups } = await readAll();
       const remaining = savedListings.filter((l) => !idSet.has(l.id));
+      await toTrash(trashEntries(savedListings, savedGroups ?? [], idSet, folder));
 
       const countByGroup = new Map();
       for (const l of remaining) {
         if (l.groupId) countByGroup.set(l.groupId, (countByGroup.get(l.groupId) ?? 0) + 1);
       }
+      const kept = new Set((savedGroups ?? []).filter((g) => g.kept).map((g) => g.id));
       for (const l of remaining) {
-        if (l.groupId && countByGroup.get(l.groupId) < 2) l.groupId = null;
+        if (l.groupId && !kept.has(l.groupId) && countByGroup.get(l.groupId) < 2) l.groupId = null;
       }
 
       const stillUsed = new Set(remaining.map((l) => l.groupId).filter(Boolean));
       await PH.browserAPI.storage.local.set({
         savedListings: remaining,
-        savedGroups: (savedGroups ?? []).filter((g) => stillUsed.has(g.id)),
+        /* A folder made by hand goes only when it is the one deleted. */
+        savedGroups: (savedGroups ?? []).filter((g) => (g.kept && g.id !== folder) || stillUsed.has(g.id)),
       });
+    });
+  }
+
+  /* ------------------------------------------------------------------ trash */
+
+  /* The bin holds the last ten, and anything newer than this besides, so a
+     large clear-out can all still be put back. */
+  const TRASH_MAX = 10;
+  const TRASH_RECENT_MS = 30 * 60 * 1000;
+
+  async function getTrash() {
+    return (await PH.browserAPI.storage.local.get("trash")).trash ?? [];
+  }
+
+  /* Newest first; call inside a lock. */
+  async function toTrash(entries) {
+    if (!entries.length) return;
+    const deletedAt = new Date().toISOString();
+    const added = entries.map((entry) => ({ id: newId(), deletedAt, ...entry }));
+    const kept = [...added, ...(await getTrash())]
+      .filter((entry, i) => i < TRASH_MAX || Date.now() - Date.parse(entry.deletedAt) < TRASH_RECENT_MS);
+    /* While what is going is still on screen, so it can be seen to go. */
+    PH.trash?.swallow?.(added);
+    await PH.browserAPI.storage.local.set({ trash: kept });
+  }
+
+  /* A new folder given up before it was named: nothing to keep in the bin. */
+  async function discardEmptyGroup(id) {
+    return withLock(async () => {
+      const { savedListings, savedGroups } = await readAll();
+      if (savedListings.some((l) => l.groupId === id)) return;
+      await PH.browserAPI.storage.local.set({ savedGroups: (savedGroups ?? []).filter((g) => g.id !== id) });
+    });
+  }
+
+  /* An empty folder of Saved goes to the bin like any other. */
+  async function deleteEmptyGroup(id) {
+    return withLock(async () => {
+      const { savedListings, savedGroups } = await readAll();
+      const group = (savedGroups ?? []).find((g) => g.id === id);
+      if (!group || savedListings.some((l) => l.groupId === id)) return;
+      await toTrash([{ kind: "group", title: group.title, group, items: [] }]);
+      await PH.browserAPI.storage.local.set({ savedGroups: savedGroups.filter((g) => g.id !== id) });
+    });
+  }
+
+  /* A group deleted whole is one entry holding its items. */
+  function trashEntries(listings, groups, ids, folder = null) {
+    const entries = [];
+    const grouped = new Set();
+    for (const group of groups) {
+      const members = listings.map((item, index) => ({ item, index })).filter((m) => m.item.groupId === group.id);
+      /* A folder made by hand stays when only its items go. */
+      if (group.kept && group.id !== folder) continue;
+      if (members.length < (group.kept ? 1 : 2) || !members.every((m) => ids.has(m.item.id))) continue;
+      entries.push({ kind: "group", title: group.title, group, items: members });
+      for (const m of members) grouped.add(m.item.id);
+    }
+    listings.forEach((item, index) => {
+      if (!ids.has(item.id) || grouped.has(item.id)) return;
+      /* A group of two ends when one goes, so what it was is kept to remake it. */
+      const group = groups.find((g) => g.id === item.groupId && !g.kept);
+      const others = group ? listings.filter((l) => l.groupId === group.id && !ids.has(l.id)).map((l) => l.id) : [];
+      entries.push({ kind: "saved", title: item.title, item, index, ...(others.length === 1 ? { group, others } : {}) });
+    });
+    return entries;
+  }
+
+  /* Clears links held by what is out of sight: the bin and archived folders. */
+  /* With the build's `id`, a bookmark kept for one of its worn items goes on
+     naming the item but marks it only once it is linked to the build again. */
+  async function unlinkHeld(matches, id) {
+    return withLock(async () => {
+      let changed = false;
+      const release = (value) => {
+        if (!id || value?.piece?.key !== id) return;
+        value.piece = { ...value.piece, key: `removed:${id}` };
+        changed = true;
+      };
+      const clear = (value) => {
+        if (!value || typeof value !== "object") return;
+        release(value);
+        if (value.solvedBuild && matches(value.solvedBuild)) {
+          value.solvedBuild = null;
+          changed = true;
+        }
+        Object.values(value).forEach(clear);
+      };
+      const trash = await getTrash();
+      clear(trash);
+      const { folders, trades } = await readAll();
+      Object.values(trades).flat().forEach(release);
+      for (const folder of folders.filter((f) => f.archivedAt)) {
+        clear(folder);
+        clear(trades[folder.id] ?? []);
+      }
+      if (changed) await PH.browserAPI.storage.local.set({ trash, folders, trades });
+    });
+  }
+
+  /* Puts an entry back where it was. Returns its title, or null if it is gone. */
+  async function restoreTrash(entryId) {
+    return withLock(async () => {
+      const trash = await getTrash();
+      const entry = trash.find((e) => e.id === entryId);
+      if (!entry) return null;
+      const { folders, trades, savedListings, savedGroups } = await readAll();
+      const groups = [...(savedGroups ?? [])];
+      const addFolder = () => {
+        if (!folders.some((f) => f.id === entry.folder.id)) folders.splice(entry.index, 0, entry.folder);
+      };
+      const addListing = (item, index) => {
+        if (savedListings.some((l) => l.id === item.id)) return;
+        if (item.groupId && !groups.some((g) => g.id === item.groupId)) item.groupId = null;
+        savedListings.splice(index, 0, item);
+      };
+
+      /* What was put back into a folder on its own stays when the folder follows. */
+      const rejoin = (id, items) => {
+        const theirs = new Set(items.map((t) => t.id));
+        trades[id] = [...items, ...(trades[id] ?? []).filter((t) => !theirs.has(t.id))];
+      };
+
+      if (entry.kind === "folder") {
+        addFolder();
+        rejoin(entry.folder.id, entry.items);
+        for (const sub of entry.subs ?? []) {
+          if (!folders.some((f) => f.id === sub.folder.id)) folders.push(sub.folder);
+          rejoin(sub.folder.id, sub.items);
+        }
+      } else if (entry.kind === "trade") {
+        if (!folders.some((f) => f.id === entry.folder.id)) folders.push(entry.folder);
+        const list = trades[entry.folder.id] ?? [];
+        if (!list.some((t) => t.id === entry.item.id)) list.splice(entry.index, 0, entry.item);
+        trades[entry.folder.id] = list;
+      } else if (entry.kind === "group") {
+        if (!groups.some((g) => g.id === entry.group.id)) groups.push(entry.group);
+        for (const { item, index } of entry.items) addListing(item, index);
+      } else {
+        /* 8: the pair it belonged to, if the other is still on its own. */
+        const other = entry.group && savedListings.find((l) => l.id === entry.others[0] && !l.groupId);
+        if (other && !groups.some((g) => g.id === entry.group.id)) {
+          groups.push(entry.group);
+          other.groupId = entry.group.id;
+        }
+        addListing(entry.item, entry.index);
+      }
+
+      await PH.browserAPI.storage.local.set({
+        folders, trades, savedListings, savedGroups: groups,
+        trash: trash.filter((e) => e.id !== entryId),
+      });
+      return entry.title;
     });
   }
 
@@ -738,15 +990,49 @@ PH.store = (() => {
     return (await readAll()).savedGroups ?? [];
   }
 
+  /* The order Saved folders were dragged into, as their ids. Those on screen
+     lead; the other game's keep theirs behind them. */
+  async function getSavedOrder() {
+    return (await readAll()).savedFolderOrder ?? [];
+  }
+  async function orderSavedFolders(ids) {
+    return withLock(async () => {
+      const { savedFolderOrder = [] } = await readAll();
+      await PH.browserAPI.storage.local.set({
+        savedFolderOrder: [...ids, ...savedFolderOrder.filter((id) => !ids.includes(id))] });
+    });
+  }
+  /* A folder that formed by itself keeps its place when it becomes a real one. */
+  async function renameInSavedOrder(from, to) {
+    return withLock(async () => {
+      const { savedFolderOrder = [] } = await readAll();
+      await PH.browserAPI.storage.local.set({
+        savedFolderOrder: savedFolderOrder.map((id) => (id === from ? to : id)) });
+    });
+  }
+
   /* Creates a new manual group and returns it — used both when dragging
      one listing onto another (a fresh group) and when renaming what was
      an automatic group (promoting it into a real, named one). */
-  async function createSavedGroup(title) {
+  /* A `kept` group is a folder made by hand: it stays with one item or none. */
+  async function createSavedGroup(title, kept = false) {
     return withLock(async () => {
       const { savedGroups } = await readAll();
-      const group = { id: newId(), title };
+      const group = { id: newId(), title, ...(kept && { kept }) };
       const list = [...(savedGroups ?? []), group];
       await PH.browserAPI.storage.local.set({ savedGroups: list });
+      return group;
+    });
+  }
+
+  /* A Saved folder's name, color, icon, fill or font. */
+  async function styleSavedGroup({ id, ...changes }) {
+    return withLock(async () => {
+      const { savedGroups } = await readAll();
+      const group = (savedGroups ?? []).find((g) => g.id === id);
+      if (!group) return null;
+      Object.assign(group, changes);
+      await PH.browserAPI.storage.local.set({ savedGroups });
       return group;
     });
   }
@@ -781,7 +1067,7 @@ PH.store = (() => {
       let groups = savedGroups ?? [];
       if (previousGroupId && previousGroupId !== listing.groupId) {
         const remainingInOld = savedListings.filter((l) => l.groupId === previousGroupId).length;
-        if (remainingInOld < 2) {
+        if (remainingInOld < 2 && !groups.find((g) => g.id === previousGroupId)?.kept) {
           for (const l of savedListings) if (l.groupId === previousGroupId) l.groupId = null;
           groups = groups.filter((g) => g.id !== previousGroupId);
         }
@@ -791,10 +1077,8 @@ PH.store = (() => {
     });
   }
 
-  /* Ungroups every listing currently in `groupId` (back to no group) and
-     deletes the now-empty group entry itself — the only action that
-     dissolves a manual group outright, as opposed to setListingGroup
-     moving one listing at a time. */
+  /* Ungroups every listing currently in `groupId` (back to no group). A
+     folder made by hand stays, empty; any other goes with its last item. */
   async function ungroupListings(groupId) {
     return withLock(async () => {
       const { savedListings, savedGroups } = await readAll();
@@ -803,14 +1087,13 @@ PH.store = (() => {
       }
       await PH.browserAPI.storage.local.set({
         savedListings,
-        savedGroups: (savedGroups ?? []).filter((g) => g.id !== groupId),
+        savedGroups: (savedGroups ?? []).filter((g) => g.kept || g.id !== groupId),
       });
     });
   }
 
   /* Appends one price observation onto a saved listing's rolling history —
-     used when "Search this exact item" finds real results (see
-     PH.saved.capturePendingPrice and the poll loop in main.js). Shares
+     used when a saved listing shows up again at another price. Shares
      nextPriceHistory's cap/dedup with bookmark trades and folder totals, so
      a same-price recheck just refreshes the latest entry's timestamp
      rather than taking a slot. */
@@ -825,23 +1108,9 @@ PH.store = (() => {
     });
   }
 
-  /* Merges `fields` onto a saved listing in place — used by
-     PH.saved.capturePendingPrice to refresh the whole captured snapshot
-     (mods, properties, rarity, icon, sourceId, listedAt, ...) from the
-     matched row on a real re-search, not just the price. Plain
-     Object.assign rather than a field-by-field setter: every field this
-     gets called with already comes straight from the same row-reading
-     functions captureListing itself uses, so there's nothing keeping this
-     any narrower than "whatever the caller read off the row." priceHistory
-     is deliberately never passed through here — that stays on
-     pushSavedListingPrice's own dedup path so a same-price re-search still
-     only refreshes a timestamp instead of overwriting real history.
-     capturePendingPrice checks the row's seller against the listing's own
-     stored seller before ever calling this — a real report caught the
-     "cheapest match" landing on a different, merely similar-looking item
-     (from a different seller) and silently overwriting the original
-     listing's record with it, so this function itself trusts its caller
-     to have already ruled that out rather than re-checking here. */
+  /* Merges `fields` onto a saved listing in place. PH.saved uses it to add
+     item text a save lacks and to trim a price history. New prices go through
+     pushSavedListingPrice, which applies the history's cap and dedup. */
   async function updateSavedListingSnapshot(id, fields) {
     return withLock(async () => {
       const { savedListings } = await readAll();
@@ -853,59 +1122,14 @@ PH.store = (() => {
     });
   }
 
-  /* Flags/clears a saved listing as "the last exact search for it found
-     zero results" — see the noResultsFound schema note above. Set by
-     PH.saved.rebuildSearch right after a real, well-formed search (exact
-     name/type + every mod pinned min=max) comes back empty; cleared by
-     that same row's "Cancel" or by deleting the listing outright.
-     Persisted on the listing itself rather than kept as in-memory UI
-     state, specifically so it shows up via the ordinary
-     PH.browserAPI.storage.onChange -> refresh every tab already reacts to — no
-     need to guess which tab counts as "the" one to prompt in when the
-     results tab the search just opened has its own independent copy of
-     this same row. */
-  async function setListingNoResults(id, value) {
-    return withLock(async () => {
-      const { savedListings } = await readAll();
-      const listing = savedListings.find((l) => l.id === id);
-      if (!listing) return;
-
-      if (value) listing.noResultsFound = true;
-      else delete listing.noResultsFound;
-      await PH.browserAPI.storage.local.set({ savedListings });
-    });
-  }
-
-  /* ------------------------------------------------------- price capture */
-
-  async function setPendingPriceCapture(id) {
-    await PH.browserAPI.storage.local.set({ pendingPriceCapture: id });
-  }
-
-  async function getPendingPriceCapture() {
-    return (await readAll()).pendingPriceCapture;
-  }
-
-  async function clearPendingPriceCapture() {
-    await PH.browserAPI.storage.local.set({ pendingPriceCapture: null });
-  }
-
-  /* ------------------------------------------------- search this exact item */
+  /* ------------------------------------------------------------ rate limits */
 
   async function getTradeSearchCooldown() {
     return (await readAll()).tradeSearchCooldown;
   }
 
-  async function setTradeSearchCooldown(blockedUntil) {
-    await PH.browserAPI.storage.local.set({ tradeSearchCooldown: blockedUntil });
-  }
-
   async function getTradeFetchCooldown() {
     return (await readAll()).tradeFetchCooldown;
-  }
-
-  async function setTradeFetchCooldown(blockedUntil) {
-    await PH.browserAPI.storage.local.set({ tradeFetchCooldown: blockedUntil });
   }
 
   async function getTradeRateState() {
@@ -932,14 +1156,14 @@ PH.store = (() => {
 
   return {
     newId, readAll, migrateLegacyBookmarks,
-    getFolders, saveFolder, deleteFolder, toggleFolderArchive, reorderFolders, pushFolderTotalCost,
+    getFolders, saveFolder, setFolderLooks, setGroupLooks, deleteFolder, toggleFolderArchive, reorderFolders, pushFolderTotalCost, nextTotals, sameTotals, countedParts, gatherSlot,
     clearFolderTotalCost, clearFolderPriceHistory,
-    getTrades, saveTrade, replaceTrades, deleteTrade, reorderTrades, pushTradePrice,
-    getSavedListings, saveSavedListingUnlessDuplicate, deleteSavedListing, deleteSavedListings, pushSavedListingPrice,
-    updateSavedListingSnapshot, setListingNoResults,
-    getSavedGroups, createSavedGroup, renameSavedGroup, setListingGroup, ungroupListings,
-    setPendingPriceCapture, getPendingPriceCapture, clearPendingPriceCapture,
-    getTradeSearchCooldown, setTradeSearchCooldown, getTradeFetchCooldown, setTradeFetchCooldown,
+    getTrades, saveTrade, replaceTrades, deleteTrade, reorderTrades, moveTrade, pushTradePrice,
+    getSavedListings, saveSavedListingUnlessDuplicate, deleteSavedListing, deleteSavedListings, deleteEmptyGroup, discardEmptyGroup, styleSavedGroup, orderSavedListings, pushSavedListingPrice,
+    updateSavedListingSnapshot,
+    getTrash, restoreTrash, unlinkHeld,
+    getSavedGroups, getSavedOrder, orderSavedFolders, renameInSavedOrder, createSavedGroup, renameSavedGroup, setListingGroup, ungroupListings,
+    getTradeSearchCooldown, getTradeFetchCooldown,
     getTradeRateState,
     noteLeague, getSettings, getLastSeenLeagues, onChange,
   };

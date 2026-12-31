@@ -52,7 +52,9 @@ PH.prices = (() => {
     await loadRate();
   }
 
+  let askedAt = 0;
   async function loadRate() {
+    askedAt = Date.now();
     const game = PH.location.current().version === "2" ? "poe2" : "poe1";
     try {
       const response = await PH.browserAPI.runtime.sendMessage({ type: "GET_CURRENCY_RATE", game });
@@ -61,6 +63,7 @@ PH.prices = (() => {
         return;
       }
       rate = response.data;
+      askAgain();
       LOG(`1 divine = ${rate.divineInChaos.toFixed(1)} chaos (${rate.league}, poe.ninja)`);
     } catch (err) {
       LOG("rate request failed:", err);
@@ -72,6 +75,15 @@ PH.prices = (() => {
     if (enabled && !rate) loadRate();
     if (!enabled) {
       for (const note of document.querySelectorAll(".ph-converted")) note.remove();
+      askAgain();
+    }
+  }
+
+  /* Rows showing no conversion are looked at again: one had no rate, or its
+     badge was taken off. */
+  function askAgain() {
+    for (const row of document.querySelectorAll(`[${MARK}]`)) {
+      if (!row.querySelector(".ph-converted")) row.removeAttribute(MARK);
     }
   }
 
@@ -92,11 +104,14 @@ PH.prices = (() => {
      actually due), on the same cadence the background service worker
      itself uses to decide whether its own cached rate needs refetching. */
   const RATE_REFRESH_MS = 15 * 60 * 1000;
+  /* The least time between two requests, answered or not. */
+  const RATE_RETRY_MS = 60 * 1000;
   function refreshRateIfStale() {
     /* No enabled/sortEnabled gate here, same reasoning as init() above —
        price-history capture depends on `rate` staying fresh even with both
        display toggles off. */
     if (rate && Date.now() - rate.fetchedAt < RATE_REFRESH_MS) return;
+    if (Date.now() - askedAt < RATE_RETRY_MS) return;
     loadRate();
   }
 
@@ -111,10 +126,8 @@ PH.prices = (() => {
      currency it tracks (see chaosValueByName, built in service-worker.js's
      fetchCurrencyRates), keyed by that same real display name, so
      chaosEquivalentOf below resolves almost any currency's real value —
-     bookmarks.js/saved.js's own toChaosEquivalent still floors to a flat
-     ~1c, but only for the rare case of a currency name that isn't in that
-     table at all (poe.ninja doesn't track it), not as a general fallback
-     the way it used to be. */
+     toChaosEquivalent below floors to a flat ~1c only a currency name that
+     isn't in that table at all (poe.ninja doesn't track it). */
   function readCurrency(priceEl) {
     const img = priceEl.querySelector('.currency-image img, img');
     const src = img?.getAttribute("src") ?? "";
@@ -197,17 +210,17 @@ PH.prices = (() => {
      read as far less intuitive in practice (e.g. "≈ 67671 ex" for a
      274-divine price) than just matching PoE1's chaos pairing. */
   function smallUnitAmount(chaosEquivalent, _version) {
-    return `${Math.round(chaosEquivalent)}c`;
+    return chaosEquivalent < 1 ? "< 1c" : `${Math.round(chaosEquivalent)}c`;
   }
 
   /* A divine amount, shown at whatever precision it actually needs — 1
      decimal by default, 2 only when the value genuinely has one (never 0,
      never a bare integer with no decimal at all, so this still lines up
      with the existing "16.0 Div" look everywhere it doesn't need the extra
-     digit). A real report caught the gap this closes: Total Cost history
-     rows showed the same "16.0 Div" for two entries that actually differed
-     by a real ~12 chaos (well under a tenth of a divine at typical
-     exchange rates), silently hiding a genuine price change from a table
+     digit). With one decimal, Total Cost history
+     rows would show the same "16.0 Div" for two entries that differ
+     by ~12 chaos (well under a tenth of a divine at typical
+     exchange rates), hiding a price change from a table
      whose whole purpose is showing exactly that. */
   function formatDivine(divineValue) {
     const oneDecimal = Math.round(divineValue * 10) / 10;
@@ -215,6 +228,8 @@ PH.prices = (() => {
     const text = Math.abs(twoDecimal - oneDecimal) < 0.005 ? oneDecimal.toFixed(1) : twoDecimal.toFixed(2);
     return `${text} Div`;
   }
+
+  const EXALT = "Exalted Orb";
 
   function annotate() {
     if (!enabled || !rate) return;
@@ -248,15 +263,21 @@ PH.prices = (() => {
          claim shown right on the trade site next to the real price, so a
          currency with no real rate stays skipped here same as before. */
       let text;
-      if (currency === "divine") {
-        text = `≈ ${smallUnitAmount(amount * rate.divineInChaos, version)}`;
-      } else if (currency === smallCurrency) {
-        const inDivine = amount / rate.divineInChaos;
-        /* Below a tenth of a divine, showing a precise number (e.g. "≈ 0.00
-           Div") reads as more precision than it has — per the developer's
-           explicit ask, show the floor itself instead of suppressing the
-           badge entirely, so a row still gets *some* conversion shown. */
-        text = inDivine < 0.1 ? "≈ < 0.1 Div" : `≈ ${inDivine.toFixed(2)} Div`;
+      if (currency === "divine" || currency === smallCurrency || currency === EXALT) {
+        /* Chaos, divine and exalted each show the other two. The exalted
+           figure is dropped (not guessed) if poe.ninja has no rate for it. */
+        const chaosEq = chaosEquivalentOf(amount, currency);
+        const exPer = rate.chaosValueByName?.[EXALT];
+        const parts = [];
+        if (currency !== smallCurrency) parts.push(smallUnitAmount(chaosEq, version));
+        if (currency !== "divine") {
+          const inDivine = chaosEq / rate.divineInChaos;
+          /* Below a tenth of a divine, a precise number (e.g. "0.00 Div")
+             reads as more precision than it has — show the floor instead. */
+          parts.push(inDivine < 0.1 ? "< 0.1 Div" : `${inDivine.toFixed(2)} Div`);
+        }
+        if (currency !== EXALT && exPer > 0) parts.push(`${Math.round(chaosEq / exPer)} Ex`);
+        text = `≈ ${parts.join(" / ")}`;
       } else {
         const chaosEquivalent = chaosEquivalentOf(amount, currency);
         if (chaosEquivalent == null) continue;
@@ -268,7 +289,7 @@ PH.prices = (() => {
       }
 
       priceEl.append(
-        PH.ui.el("span", { class: "ph-converted", text, title: `poe.ninja · ${rate.league}` })
+        PH.ui.el("span", { class: "ph-converted", text })
       );
     }
   }
@@ -280,19 +301,14 @@ PH.prices = (() => {
      those two) — its own real value from rate.chaosValueByName, built in
      service-worker.js's fetchCurrencyRates from poe.ninja's full currency
      catalog (Orb of Alchemy, Gemcutter's Prism, ...), not just chaos/divine.
-     Real PoE2 listings commonly get priced in exactly those two — this used
-     to floor straight to null for both, meaning a search where every
-     listing happened to use one of them could never produce a "cheapest on
-     page" price at all (see cheapestOnPage below, and PH.bookmarks.
-     notePriceIfMatch/PH.saved.capturePendingPrice which depend on it).
-     Still returns null (never guesses) for the rare currency name that
-     genuinely isn't in poe.ninja's own catalog, or when no rate has loaded
-     yet at all — unlike the saved-listing math in bookmarks.js/saved.js
-     (which floors an unresolvable currency to a flat ~1c for sorting/
-     totals on a user's own curated data), this drives *automatic* "what's
-     the cheapest thing on this page" picking, where a guessed floor could
-     make a cheap-looking listing wrongly win over a genuinely cheaper,
-     resolvable one. */
+     PoE2 listings are commonly priced in those other currencies.
+     Returns null (never guesses) for a currency name that isn't in
+     poe.ninja's catalog, or when no rate has loaded yet. Unlike the math on
+     saved listings and bookmarks (which floors an unresolvable currency to a
+     flat ~1c for sorting and totals on a user's own curated data), this drives
+     *automatic* "what's the cheapest thing on this page" picking, where a
+     guessed floor could make a cheap-looking listing wrongly win over a
+     genuinely cheaper, resolvable one. */
   function chaosEquivalentOf(amount, currency) {
     if (currency === "chaos") return amount;
     if (currency === "divine") return rate ? amount * rate.divineInChaos : null;
@@ -300,42 +316,46 @@ PH.prices = (() => {
     return perUnit != null ? amount * perUnit : null;
   }
 
-  /* Reads every visible result row's price and returns the cheapest as
-     { amount, currency }, or null if there's nothing comparable on the page.
-     Skips bulk-exchange rows — those price currency-to-currency, not
-     item-to-currency, and don't use this same price markup. */
-  function cheapestOnPage() {
-    let best = null;
-    let bestChaos = Infinity;
+  /* The chaos-equivalent of a stored { amount, currency }, for sorting, totals
+     and trends on the user's own saved listings and bookmarks.
 
-    for (const row of PH.ui.tradeRoot().querySelectorAll(`${ROW}:not(.exchange)`)) {
-      const priced = readRowPrice(row);
-      if (!priced) continue;
-      const chaosEquivalent = chaosEquivalentOf(priced.amount, priced.currency);
-      if (chaosEquivalent == null) continue;
-
-      if (chaosEquivalent < bestChaos) {
-        bestChaos = chaosEquivalent;
-        best = { amount: priced.amount, currency: priced.currency };
-      }
-    }
-
-    return best;
+     A null from chaosEquivalentOf has two meanings: no rate has loaded yet
+     (temporary, so null is passed on and a total stays unknown rather than
+     dipping), or the currency isn't in poe.ninja's catalog (permanent, so it
+     counts as a flat ~1 chaos and stays comparable). */
+  function toChaosEquivalent(entry) {
+    const real = chaosEquivalentOf(entry.amount, entry.currency);
+    if (real != null) return real;
+    return rate ? 1 : null;
   }
 
-  /* Same comparison as cheapestOnPage, but returns the row element itself
-     rather than just its price — for callers that need to read something
-     else off that specific row too (PH.saved.capturePendingPrice reads its
-     "listed X ago" text). Kept separate rather than having cheapestOnPage
-     itself return the row: that object flows straight into browser storage
-     (PH.store.pushTradePrice/pushSavedListingPrice), and a DOM element
-     isn't serializable — mixing the two would risk a silent storage bug
-     the moment someone spread the wrong return value into a saved entry. */
+  /* True for a listing that can't actually be bought: the site tags it
+     "Item is in demand", or marks it as no longer available. Such a row
+     still shows a price, often the lowest on the page, so it must not seed a
+     bookmark's price or, through it, a folder's Total Cost. Checked by class
+     name and by the notice text, so either form of the marker is caught. */
+  const UNBUYABLE_SELECTOR = ".gone, .unavailable, .sold, .in-demand";
+  const UNBUYABLE_TEXT = /item is in demand|no longer available/i;
+  function isUnbuyable(row) {
+    if (row.matches(UNBUYABLE_SELECTOR) || row.querySelector(UNBUYABLE_SELECTOR)) return true;
+    return UNBUYABLE_TEXT.test(row.textContent ?? "");
+  }
+
+  /* A listing whose price stands for nothing: it can't be bought, or it meets
+     the search's minimums only through runes its buyer would replace. */
+  const isPassedOver = (row) => PH.runeless.isShort(row) || isUnbuyable(row);
+
+  /* The row of the cheapest listing on the page, or null if there's nothing
+     comparable, or not yet. Skips those passed over (see isPassedOver), and
+     bulk-exchange rows — those price currency-to-currency, not
+     item-to-currency, and don't use this same price markup. */
   function cheapestRowOnPage() {
+    if (PH.runeless.pending()) return null;
     let bestRow = null;
     let bestChaos = Infinity;
 
     for (const row of PH.ui.tradeRoot().querySelectorAll(`${ROW}:not(.exchange)`)) {
+      if (isPassedOver(row)) continue;
       const priced = readRowPrice(row);
       if (!priced) continue;
       const chaosEquivalent = chaosEquivalentOf(priced.amount, priced.currency);
@@ -349,6 +369,99 @@ PH.prices = (() => {
 
     return bestRow;
   }
+
+  /* That row's price as { amount, currency }, with its `deal` if it is one, or
+     null. A plain object, as it goes straight into browser storage. */
+  function cheapestOnPage() {
+    const row = cheapestRowOnPage();
+    if (!row) return null;
+    const { amount, currency } = readRowPrice(row);
+    const deal = dealsOnPage().get(row.dataset.id);
+    return { amount, currency, ...(deal && isFresh(row) ? { deal: { ...deal, at: seen.get(row).at } } : {}) };
+  }
+
+  /* ------------------------------------------------------------ hot deals --
+     A listing well under the next cheapest one in the same results: what is
+     saved by buying it now. Those are live and match the same filters, which an
+     average from elsewhere is not and does not. */
+  /* Ten divine off always counts, and on what costs less, a share of the next
+     price, though never under a divine. */
+  const DEAL_SAVES = 10; // divine
+  const DEAL_SHARE = 0.15;
+  const DEAL_LEAST = 1; // divine
+  const DEAL_FEW = 3; // at one price: more of them are the going price
+  const DEAL_PEERS = 5; // of the dearer ones are kept to show
+  const DEAL_LASTS_MS = 10 * 60 * 1000; // a real one is soon sold
+
+  /* The deals among `lots`, [ { id, amount, currency, chaos } ], as a Map of id
+     to { saves (in divine), under (percent), heat (0 to 1), next }. Only the
+     cheapest can be one, with any others at its very price: they would save the
+     same, and are passed over in looking for the next. */
+  function dealsAmong(lots, divineInChaos) {
+    const sorted = [...lots].sort((a, b) => a.chaos - b.chaos);
+    /* Converted prices that are equal can differ in their last digits. */
+    const atLeast = (a, b) => a >= b * (1 - 1e-9);
+    const at = sorted.findIndex((lot) => !atLeast(sorted[0].chaos, lot.chaos));
+    if (at < 0 || at > DEAL_FEW) return new Map();
+    const next = sorted[at].chaos;
+    const saves = next - sorted[0].chaos;
+    const needed = Math.max(DEAL_LEAST * divineInChaos, Math.min(next * DEAL_SHARE, DEAL_SAVES * divineInChaos));
+    if (!atLeast(saves, needed)) return new Map();
+    return new Map(sorted.slice(0, at).map(({ id }) => [id, {
+      saves: Math.round((saves / divineInChaos) * 100) / 100,
+      under: Math.round((saves / next) * 100),
+      heat: Math.round(Math.max(0, Math.min(1, (saves / needed - 1) / 4)) * 100) / 100,
+      next: sorted.slice(at, at + DEAL_PEERS).map(({ amount, currency }) => [amount, currency]),
+    }]));
+  }
+
+  /* Only of results the site has sorted by price, cheapest first: in any other
+     order the ones on the page are not the next cheapest. */
+  function dealsOnPage() {
+    if (!rate) return new Map();
+    const lots = [];
+    for (const row of PH.ui.tradeRoot().querySelectorAll(`${ROW}:not(.exchange)`)) {
+      if (!row.querySelector('[data-field="price"].sorted-asc') || isPassedOver(row)) continue;
+      const priced = readRowPrice(row);
+      const chaos = priced && chaosEquivalentOf(priced.amount, priced.currency);
+      if (chaos == null) continue;
+      lots.push({ id: row.dataset.id, amount: priced.amount, currency: priced.currency, chaos });
+    }
+    return dealsAmong(lots, rate.divineInChaos);
+  }
+
+  /* Sets a glow and a tag on each deal, and takes them off again once it is
+     old. Rows are drawn anew by each search, so a row's age is its search's.
+     Returns the deals. */
+  const seen = new WeakMap(); // row -> { id, at }
+  /* Whether a deal's row was first seen lately enough to still say so. */
+  function isFresh(row) {
+    if (seen.get(row)?.id !== row.dataset.id) seen.set(row, { id: row.dataset.id, at: Date.now() });
+    return Date.now() - seen.get(row).at < DEAL_LASTS_MS;
+  }
+  function markDeals() {
+    if (PH.runeless.pending()) return new Map(); // what is lit stays so until then
+    const deals = dealsOnPage();
+    for (const row of PH.ui.tradeRoot().querySelectorAll(ROW)) {
+      const deal = deals.get(row.dataset.id);
+      const fresh = isFresh(row); // of every row, as one may turn out a deal later
+      if (deal) deal.at = seen.get(row).at;
+      const lit = Boolean(deal) && fresh;
+      const tag = row.querySelector(".ph-deal-tag");
+      if (row.classList.contains("ph-deal") !== lit) row.classList.toggle("ph-deal", lit);
+      if (!lit) { tag?.remove(); continue; }
+      const text = dealText(deal);
+      if (tag?.textContent === text) continue;
+      tag?.remove();
+      row.style.setProperty("--heat", deal.heat);
+      row.querySelector('[data-field="price"]').after(PH.ui.el("span", { class: "ph-deal-tag" }, PH.ui.flame(), text));
+    }
+    return deals;
+  }
+  const dealText = ({ saves, under }, lit = true) => {
+    const text = `${Number(saves.toFixed(saves >= 10 ? 0 : 1))} Div (${under}%)`;
+    return lit ? `Save ${text}` : `Was ${text} under the next`;
+  };
 
   /* Reorders the currently visible results so the true cheapest listing (by
      the same chaos-equivalent math cheapestOnPage uses) ends up on top.
@@ -484,11 +597,10 @@ PH.prices = (() => {
   }
 
   return {
-    init, annotate, setEnabled, setSortEnabled, currentRate, cheapestOnPage, cheapestRowOnPage,
+    init, annotate, markDeals, dealsAmong, dealText, DEAL_LASTS_MS, setEnabled, setSortEnabled, currentRate, cheapestOnPage, cheapestRowOnPage,
     readRowPrice, sortResultsByPrice, loadPriceIndex, matchItem, refreshRateIfStale,
-    /* Exported so bookmarks.js/saved.js's own toChaosEquivalent can share
-       this exact lookup (including the now-real per-currency rates) rather
-       than keeping a second, drifting copy of the same three-way branch. */
+    /* Shared by bookmarks.js and saved.js. */
+    toChaosEquivalent,
     chaosEquivalentOf,
     /* Exported so bookmarks.js's formatChaosOrDivine/formatChaosDelta (Total
        Cost and price-history diffs) and saved.js's own diff formatter share

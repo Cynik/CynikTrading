@@ -88,28 +88,19 @@
                                             otherwise be, but which tag
                                             carries it hasn't been confirmed
                                             against a real corrupted row yet
-                                            (only seen in a user screenshot
-                                            of the live trade site itself,
-                                            not this extension's own DOM
-                                            read). isCorrupted below matches
+                                            (only seen drawn on the trade
+                                            site itself). isCorrupted below matches
                                             by exact trimmed text over every
                                             descendant rather than guessing
                                             a tag, so it still works whatever
                                             the real element turns out to
-                                            be — but this one still needs a
-                                            real outerHTML paste to move from
-                                            "should work" to "verified."
+                                            be — though that element is not
+                                            confirmed.
 
    Price reuses PH.prices.readRowPrice — see the note at the top of
    prices.js for that selector.
 
-   "Search this exact item" calls GGG's own trade-search API directly and
-   opens the real results —
-   not a prefilled query you still have to finish yourself. See the long
-   comment above searchTrade for what that means, why it's allowed here
-   specifically (a deliberate exception, not a default), and the care it's
-   built with. That needs a stat's own internal id, not just its rendered
-   text, so modLines below also reads:
+   Each modifier keeps the trade site's own stat id as well as its text:
 
      .item-mod [data-field^="stat."]  (attribute, not just its text this
                                        time) — e.g. "stat.explicit.stat_
@@ -127,7 +118,7 @@
 window.PH = window.PH || {};
 
 PH.saved = (() => {
-  const { el, button, empty, timeAgo, toast, formatPrice, confirmRow, menu, inlineForm } = PH.ui;
+  const { el, button, empty, timeAgo, toast, formatPrice, menu, inlineForm, makeSortable } = PH.ui;
 
   const ROW = ".resultset > div.row[data-id]";
   const MARK = "ph-savable";
@@ -149,94 +140,61 @@ PH.saved = (() => {
     localStorage.setItem(GROUP_COLLAPSE_KEY, [...set].join(","));
   }
 
-  /* {amount, currency} -> a chaos-equivalent number. Delegates to
-     PH.prices.chaosEquivalentOf, which resolves almost any currency's real
-     value via poe.ninja's own catalog (fetchCurrencyRates in
-     service-worker.js), not just chaos/divine — a listing can genuinely be
-     saved priced in Orb of Alchemy, Gemcutter's Prism, etc. (captureListing
-     reads whatever the row actually says), and now gets a real conversion
-     instead of a flat guess for those.
-
-     A null from chaosEquivalentOf is ambiguous — "no rate loaded at all
-     yet" (temporary, resolves itself once the fetch lands) vs "the rate IS
-     loaded but this currency genuinely isn't in poe.ninja's catalog"
-     (permanent). Only the permanent case floors to a flat ~1
-     chaos-equivalent (a deliberate, explicit approximation for sorting/
-     diff/group-price math on your own saved listings, not a real
-     conversion); the temporary case propagates null instead, matching
-     bookmarks.js's own toChaosEquivalent — collapsing the two into one
-     flat floor caused a real Total Cost oscillation bug there (see its own
-     comment for the full account), and this shares the same
-     PH.prices.chaosEquivalentOf dependency even though Saved listings have
-     no summed total of their own to oscillate. */
-  function toChaosEquivalent(entry) {
-    const real = PH.prices.chaosEquivalentOf(entry.amount, entry.currency);
-    if (real != null) return real;
-    return PH.prices.currentRate() ? 1 : null;
+  /* Opens one group and shuts the others, and the build's folder with them. */
+  function openOnly(id) {
+    for (const other of document.querySelectorAll("#ph-panel .ph-saved-list > .ph-saved-group")) {
+      setGroupCollapsed(other.dataset.id, other.dataset.id !== id);
+      PH.scrollDock.mine(other.dataset.id, false);
+    }
+    setGroupCollapsed(id, false);
+    PH.scrollDock.mine(id, true);
+    PH.builds.setTray(false);
   }
 
-  function chaosDelta(before, after) {
-    const b = toChaosEquivalent(before);
-    const a = toChaosEquivalent(after);
-    return b != null && a != null ? a - b : null;
+  /* Items folded down to their title bar, open unless listed here. */
+  const SHUT_KEY = "ph-shut-saved-items";
+  const shutItems = () => new Set((localStorage.getItem(SHUT_KEY) || "").split(",").filter(Boolean));
+  function setShut(ids, shut) {
+    const set = shutItems();
+    for (const id of ids) shut ? set.add(id) : set.delete(id);
+    localStorage.setItem(SHUT_KEY, [...set].join(","));
+  }
+
+  /* A group's button opens all its items, or folds them once all are open. */
+  function labelFold(button, ids) {
+    const shut = shutItems();
+    const open = ids.every((id) => !shut.has(id));
+    button.textContent = open ? "−" : "+";
+    const hint = open ? "Collapse all items" : "Expand all items";
+    PH.ui.tip(button, hint);
+    button.setAttribute("aria-label", hint);
+  }
+
+  /* The button on a folder of saved items, wherever it is drawn. */
+  function foldButton(ids, opening) {
+    const node = PH.ui.iconButton("", {
+      onClick: () => {
+        const shut = shutItems();
+        const open = ids.every((id) => !shut.has(id));
+        setShut(ids, open);
+        if (!open) opening?.();
+        PH.panel.refresh();
+      },
+    });
+    node.classList.add("ph-saved-group-fold");
+    labelFold(node, ids);
+    node.ids = ids;
+    return node;
   }
 
   /* The chaos-equivalent of a listing's own latest price, for sorting —
      null for a listing with no priceHistory (pre-history listings that
      only ever got a plain price string) or a divine price with no rate
-     loaded yet; entryChaosPrice/sortEntries below always put those last
+     loaded yet; priceComparator puts those last
      regardless of direction, never guessing where they'd land. */
   function listingChaosPrice(listing) {
     const latest = (listing.priceHistory ?? []).at(-1);
-    return latest ? toChaosEquivalent(latest) : null;
-  }
-
-  /* Matches typed text against everything visible on a listing's own
-     card — title, seller, the "Unidentified" badge, and each mod's
-     rendered text — not just the title, so e.g. typing a stat ("30%") or
-     a seller name filters correctly too.
-
-     Fuzzy the same way the trade site's own auto-~ stat search is (see
-     main.js's tilde-prefix feature): each word in the typed text
-     just has to appear *somewhere* in the combined text, in any order —
-     not as one contiguous phrase. "max life" matches "+90 to maximum
-     Life" (both words present — "max" inside "maximum", "life" on its
-     own — even though "max life" itself isn't a substring anywhere), the
-     same way typing "~max life" into a trade-site stat filter would.
-     Unlike the trade site's own version this never needs a leading ~ —
-     the filter box has nothing else it could mean by a plain word. */
-  function matchesFilter(listing, needle) {
-    if (!needle) return true;
-    const mods = (listing.mods ?? []).map((mod) => (typeof mod === "string" ? mod : mod.text));
-    const haystack = [
-      listing.title,
-      listing.seller,
-      listing.unidentified ? "Unidentified" : "",
-      listing.corrupted ? "Corrupted" : "",
-      ...mods,
-    ].filter(Boolean).join(" \n ");
-    return matchesWords(haystack, needle);
-  }
-
-  /* The word-matching core of matchesFilter, pulled out so entryMatchesFilter
-     below can run the exact same fuzzy rule against a group's own title,
-     not just a listing's fields. */
-  function matchesWords(haystack, needle) {
-    const words = needle.toLowerCase().split(/\s+/).filter(Boolean);
-    const hay = (haystack ?? "").toLowerCase();
-    return words.every((word) => hay.includes(word));
-  }
-
-  /* Whether a render-ready entry (see buildGroups) should show at all
-     under the current filter text — a group counts as matching if its
-     own name does, or if any one of its members would on their own
-     (the whole group stays together either way; searching doesn't
-     partially reveal a group down to just the matching listing). */
-  function entryMatchesFilter(entry, needle) {
-    if (!needle) return true;
-    if (entry.kind === "group" && matchesWords(entry.title, needle)) return true;
-    const listings = entry.kind === "group" ? entry.members : [entry.listing];
-    return listings.some((l) => matchesFilter(l, needle));
+    return latest ? PH.prices.toChaosEquivalent(latest) : null;
   }
 
   /* ------------------------------------------------------------- grouping ---- */
@@ -249,13 +207,10 @@ PH.saved = (() => {
      to "the API exposing which unique this is" actually available), and by
      rarity + item category (e.g. "Rare Boots", "Magic Amulet") for
      magic/rare/normal gear — any two rares of the same slot are considered
-     comparable, not just two rolls of the exact same base. This was an
-     explicit correction: an earlier design tried to match magic/rare
-     listings by exact base type (icon URL, with a text-clustering
-     fallback for when icon-matching missed same-base pairs for reasons
-     never pinned down) — real testing showed that was both unreliable and
-     narrower than actually wanted; "all Rare Boots together" was the real
-     expectation, not "only boots that share one exact base." Manual
+     comparable, not just two rolls of the exact same base. Matching
+     magic/rare listings by exact base type (by icon URL or text) is both
+     unreliable and too narrow: the group is "all Rare Boots together", not
+     "only boots that share one exact base." Manual
      grouping (dragging one listing onto another — see
      wireGroupDrag/groupListings) always takes priority over whatever an
      item would've auto-grouped into. A group of one item never renders as
@@ -274,7 +229,7 @@ PH.saved = (() => {
      construction for auto-groups (every member already shares the exact
      key that produced the label), and for a manual group because nothing
      here ever touches its title after creation except an explicit
-     "Rename group". */
+     "Rename folder". */
 
   /* The item's own defining category word — "Boots", "Amulet", "Sword",
      ... — taken as the last word of type (or title, for a listing saved
@@ -283,10 +238,9 @@ PH.saved = (() => {
      inside or after it, so this stays reliable even for a magic/rare
      item's single header line mixing rolled affix words in ahead of the
      real base ("Weaponmaster's Infernal Sword" ends in "Sword" same as a
-     plain "Infernal Sword" would) — confirmed against the exact case that
-     prompted this whole redesign, three differently-named rare boots
+     plain "Infernal Sword" would) — three differently-named rare boots, for example
      ("Cataclysm Road Wyvernscale Boots", "Glyph Span Dragonscale Boots",
-     "Havoc March Murder Boots") that all correctly reduce to "Boots".
+     "Havoc March Murder Boots"), all reduce to "Boots".
      Most equipment slots follow this pattern (Boots/Gloves/Helmet/Amulet/
      Ring/Belt/Quiver/Shield/Sword/Axe/Bow/...); body armour bases are a
      known exception (e.g. "Vaal Regalia" doesn't end in a category word
@@ -297,7 +251,8 @@ PH.saved = (() => {
      there's no type/title text to work with. */
   function itemCategory(listing) {
     const text = listing.type || listing.title || "";
-    const words = text.trim().split(/\s+/).filter(Boolean);
+    /* A magic item's name can end in its suffix, after the base. */
+    const words = (listing.rarity === "magic" ? text.replace(/ of .*$/, "") : text).trim().split(/\s+/).filter(Boolean);
     return words.length ? words[words.length - 1] : null;
   }
 
@@ -309,7 +264,10 @@ PH.saved = (() => {
      for a listing saved before rarity/type/title existed. */
   function autoGroupKey(listing) {
     if (listing.rarity === "unique") {
-      return listing.icon ? `icon:${listing.icon}` : null;
+      /* A unique's artwork is its own, so it keys copies not yet identified;
+         one listed without artwork goes by its name. */
+      if (listing.icon) return `icon:${listing.icon}`;
+      return listing.title ? `title:${listing.title}` : null;
     }
     if (listing.rarity === "magic" || listing.rarity === "rare" || listing.rarity === "normal") {
       const category = itemCategory(listing);
@@ -368,8 +326,8 @@ PH.saved = (() => {
      groups can end up here transiently between a member being removed
      and the empty-group cleanup, automatic ones just never reach 2 —
      still renders as a plain single, not a group of one. sortIndex is
-     each entry's position in `listings` (via its first member), used to
-     keep a stable order when no price sort is active. */
+     each entry's position in `listings` (via its first member), which is
+     the order entries are drawn in. */
   function buildGroups(listings, groups) {
     const manualById = new Map();
     const ungrouped = [];
@@ -393,14 +351,16 @@ PH.saved = (() => {
 
     const entries = [];
     const grouped = new Set();
+    for (const g of groups) if (g.kept && !manualById.has(g.id)) manualById.set(g.id, []);
 
     for (const [groupId, members] of manualById) {
-      if (members.length < 2) continue;
       const meta = groups.find((g) => g.id === groupId);
+      if (members.length < 2 && !meta?.kept) continue;
       entries.push({
-        kind: "group", manual: true, id: groupId,
+        kind: "group", manual: true, id: groupId, kept: Boolean(meta?.kept), look: meta,
         title: meta?.title ?? autoGroupLabel(members),
-        members, sortIndex: listings.indexOf(members[0]),
+        /* A folder still empty goes after everything, where it was made. */
+        members, sortIndex: members.length ? listings.indexOf(members[0]) : Number.MAX_SAFE_INTEGER,
       });
       members.forEach((m) => grouped.add(m.id));
     }
@@ -422,20 +382,7 @@ PH.saved = (() => {
     return entries;
   }
 
-  /* The cheapest chaos-equivalent price among an entry's listings (its
-     own price for a single) — what price-sorting orders entries by, so a
-     group sorts to wherever its best listing would've sorted on its own.
-     null (sorts last, either direction) if nothing in the entry has a
-     comparable price. */
-  function entryChaosPrice(entry) {
-    const members = entry.kind === "group" ? entry.members : [entry.listing];
-    const prices = members.map(listingChaosPrice).filter((p) => p != null);
-    return prices.length ? Math.min(...prices) : null;
-  }
-
-  /* Shared by sortEntries (comparing whole entries by entryChaosPrice) and
-     the member-sort below (comparing individual listings by
-     listingChaosPrice) — same null-sorts-last rule either way. */
+  /* Listings without a comparable price go last, either direction. */
   function priceComparator(dir, priceOf) {
     return (a, b) => {
       const pa = priceOf(a);
@@ -446,45 +393,6 @@ PH.saved = (() => {
       return dir === "asc" ? pa - pb : pb - pa;
     };
   }
-
-  /* Ascending/descending by entryChaosPrice (which group sorts to wherever
-     its own best listing would've), or each entry's own position in the
-     original (already filtered) list when dir is null — this only
-     reorders which group/single appears where in the top-level list, not
-     what's inside a group; see groupSortDirs below for that. Always a
-     copy, never mutating `entries`. */
-  function sortEntries(entries, dir) {
-    if (!dir) return [...entries].sort((a, b) => a.sortIndex - b.sortIndex);
-    return [...entries].sort(priceComparator(dir, entryChaosPrice));
-  }
-
-  /* Each group's own price-sort state, independent of the list's own
-     sortDir above and of every other group's — its own button in the
-     group header (see groupRow) cycles null -> asc -> desc -> null, the
-     same 3-state shape as the list-level one. Not persisted; like
-     filterText/sortDir, resets on a fresh boot. */
-  const groupSortDirs = new Map(); // entry.id -> "asc" | "desc" | null
-  const groupSortDir = (id) => groupSortDirs.get(id) ?? null;
-  function setGroupSortDir(id, dir) {
-    dir ? groupSortDirs.set(id, dir) : groupSortDirs.delete(id);
-  }
-
-  /* A listing id to scroll to and briefly highlight the next time render()
-     draws it — set right before "Search this exact item" flags a listing
-     as noResultsFound (see rebuildSearch), so the "it's gone, remove it?"
-     prompt doesn't get lost somewhere down a long list you'd otherwise
-     have to go hunting for. Consumed once (cleared right after use) so it
-     doesn't re-trigger on every later render. Scoped to whichever tab
-     actually clicked the button — the flag itself reaches every tab
-     showing this listing via storage sync (see the schema note on
-     noResultsFound in store.js), but this scroll cue is local, ordinary
-     module state, not something that could follow it there too. */
-  let pendingFocusListingId = null;
-
-  /* Shared by the list-level sort button and each group's own — same
-     3-state cycle, same label shape either way. */
-  const sortLabel = (dir) => (dir === "asc" ? "Price ▲" : dir === "desc" ? "Price ▼" : "Sort by price");
-  const nextSortDir = (dir) => (dir === null ? "asc" : dir === "asc" ? "desc" : null);
 
   /* Whether a set of listings look like "the same item" by autoGroupKey —
      used only to decide how to *name* a freshly dragged-together group
@@ -500,7 +408,7 @@ PH.saved = (() => {
      look like the same item (autoGroupKey agrees across all of them) get
      the same logical name auto-grouping itself would've used. Anything
      else — genuinely different items dragged together on purpose — gets
-     "Mixed Group N", the lowest N not already used by another mixed
+     "Mixed Folder N", the lowest N not already used by another mixed
      group, so re-using a number some other mixed group still has doesn't
      make two groups look like the same one. */
   async function nameForNewGroup(members) {
@@ -508,11 +416,11 @@ PH.saved = (() => {
 
     const existing = await PH.store.getSavedGroups();
     const used = new Set(
-      existing.map((g) => Number(/^Mixed Group (\d+)$/.exec(g.title)?.[1])).filter((n) => Number.isFinite(n))
+      existing.map((g) => Number(/^Mixed (?:Group|Folder) (\d+)$/.exec(g.title)?.[1])).filter((n) => Number.isFinite(n))
     );
     let n = 1;
     while (used.has(n)) n++;
-    return `Mixed Group ${n}`;
+    return `Mixed Folder ${n}`;
   }
 
   /* Drags one listing onto another to group them — the only way a manual
@@ -549,13 +457,16 @@ PH.saved = (() => {
     } else {
       const targetKey = autoGroupKey(target);
       const targetVersion = target.location?.version ?? "1";
-      const autoCompany = targetKey
-        ? listings.filter((l) => !l.groupId && l.id !== dragged.id && l.id !== target.id
+      /* What hangs from the open build is drawn apart, so it is no company. */
+      const autoCompany = targetKey && !hangs(target, dragBuild)
+        ? listings.filter((l) => !l.groupId && !hangs(l, dragBuild) && l.id !== dragged.id && l.id !== target.id
             && autoGroupKey(l) === targetKey && (l.location?.version ?? "1") === targetVersion)
         : [];
       const members = [target, ...autoCompany, dragged];
       const group = await PH.store.createSavedGroup(await nameForNewGroup(members));
       for (const member of members) await PH.store.setListingGroup(member.id, group.id);
+      /* A folder that had formed by itself keeps its place. */
+      if (targetKey) await PH.store.renameInSavedOrder(`auto:${targetKey}`, group.id);
     }
 
     PH.panel.refresh();
@@ -563,9 +474,9 @@ PH.saved = (() => {
 
   /* Drag-to-group, wired once on the whole list (event delegation via
      [data-listing-id], not per-row listeners) so it keeps working across
-     re-renders that swap the list's own children — see renderFilteredList.
-     Each row is draggable outright (see listingRow's draggable: "true"),
-     not gated behind a separate grip handle. Handles BOTH dropping onto
+     re-renders that swap the list's own children — see renderList.
+     A row is picked up from anywhere on it, and dragging one out of the panel
+     deletes it. Handles BOTH dropping onto
      another row (grouping) and dropping anywhere else within the list at
      all — the gap between two group cards, say — as ungrouping, resolved
      directly here rather than leaning on wireDocumentUngroupDrop below
@@ -579,13 +490,24 @@ PH.saved = (() => {
      (over the compare modal, say) — see the note there. stopPropagation
      on drop keeps the two from double-handling the same event when a
      drop does land inside the list. */
-  function wireGroupDrag(list) {
-    wireDocumentUngroupDrop();
+  function wireListingDrag(list) {
+    list.addEventListener("pointerdown", (e) => {
+      const row = e.target.closest("[data-listing-id]:not(.ph-saved-group-head)");
+      if (row) PH.ui.armDrag(row, e.target);
+    });
 
     list.addEventListener("dragstart", (e) => {
-      const row = e.target.closest("[data-listing-id]");
+      const row = e.target.closest("[data-listing-id]:not(.ph-saved-group-head)");
       if (!row) return;
-      draggedListingId = row.dataset.listingId;
+      const id = row.dataset.listingId;
+      PH.ui.dragOut(row, async () => {
+        /* Dealt with here, so dragend doesn't also ungroup it. */
+        dragOutcomeHandled = true;
+        await PH.store.deleteSavedListing(id);
+        PH.panel.refresh();
+      });
+      draggedListingId = id;
+      draggedHung = Boolean(row.closest(".ph-hung-saved"));
       dragOutcomeHandled = false;
       row.classList.add("ph-dragging");
       e.dataTransfer.effectAllowed = "move";
@@ -595,17 +517,31 @@ PH.saved = (() => {
          actually in a group — dropping an already-standalone listing onto
          it would just be a no-op (see removeFromGroup's own guard), so
          showing it then would be a target that does nothing. */
-      if (row.closest(".ph-saved-group")) ungroupZoneEl?.classList.add("ph-ungroup-zone-active");
+      if (row.closest(".ph-saved-group:not(.ph-saved-ungrouped)")) ungroupZoneEl?.classList.add("ph-ungroup-zone-active");
     });
 
+    list.addEventListener("dragend", (e) => {
+      e.target.closest("[data-listing-id]")?.classList.remove("ph-dragging");
+      if (!dragOutcomeHandled && draggedListingId && e.dataTransfer.dropEffect !== "none") {
+        removeFromGroup(draggedListingId);
+      }
+      draggedListingId = null;
+      for (const lit of document.querySelectorAll("#ph-panel .ph-drop-target")) lit.classList.remove("ph-drop-target");
+      ungroupZoneEl?.classList.remove("ph-ungroup-zone-active", "ph-drop-target");
+    });
+  }
+
+  function wireGroupDrag(list) {
+    wireDocumentUngroupDrop();
+    wireListingDrag(list);
+
     /* The same gold outline a valid group target already gets doubles as
-       the ungroup feedback too, per an explicit ask — applied to the
+       the ungroup feedback too, applied to the
        whole list itself (the "ungrouped container" the listing is
        conceptually moving into) whenever the pointer isn't over some
-       other row, rather than the dragged listing's own group card (tried
-       first, but corrected per a follow-up: the destination being
-       highlighted should be where it's landing — the list as a whole —
-       not where it's leaving). Recomputed from scratch every dragover
+       other row, rather than the dragged listing's own group card: what
+       is highlighted is where it's landing — the list as a whole —
+       not where it's leaving. Recomputed from scratch every dragover
        (toggle, not add/remove split across dragover/dragleave) so the
        list's own highlight and a target row's own highlight can never
        both end up lit, or get stuck lit, from a missed edge case between
@@ -635,33 +571,15 @@ PH.saved = (() => {
       e.stopPropagation();
       dragOutcomeHandled = true;
 
-      if (!row) removeFromGroup(draggedListingId);
-      else if (row.dataset.listingId !== draggedListingId) groupListings(draggedListingId, row.dataset.listingId);
-    });
-
-    /* dragend always fires, whatever happened during the drag — a
-       successful drop somewhere, one that landed on a target whose own
-       drop handler didn't do its job for whatever reason, or a genuine
-       cancel (Escape, or releasing outside the browser window). Only the
-       middle case needs handling here: if nothing already resolved this
-       drag (dragOutcomeHandled) AND the browser doesn't consider it an
-       outright cancel (dropEffect stays "none" for that — every real drop
-       location on this page already gets preventDefault via wireGroupDrag/
-       wireDocumentUngroupDrop, so a genuine drop never leaves it at
-       "none"), treat it the same as dropping into open space: ungroup.
-       removeFromGroup's own guard makes this a no-op for anything that
-       wasn't grouped to begin with, so there's no harm in reaching this
-       point on an ordinary drag that already WAS handled some other way —
-       dragOutcomeHandled is what actually gates it. */
-    list.addEventListener("dragend", (e) => {
-      e.target.closest("[data-listing-id]")?.classList.remove("ph-dragging");
-      if (!dragOutcomeHandled && draggedListingId && e.dataTransfer.dropEffect !== "none") {
-        removeFromGroup(draggedListingId);
+      /* Onto a folder's empty space: into that folder. */
+      const folder = !row && e.target.closest(".ph-saved-group-kept");
+      /* One of the build's items dropped down here leaves the build. */
+      if (draggedHung) {
+        PH.builds.remove(e, { kind: "listing", id: draggedListingId }, dragBuild, "this item");
       }
-      draggedListingId = null;
-      list.classList.remove("ph-drop-target");
-      for (const dropTarget of list.querySelectorAll(".ph-drop-target")) dropTarget.classList.remove("ph-drop-target");
-      ungroupZoneEl?.classList.remove("ph-ungroup-zone-active", "ph-drop-target");
+      else if (folder) PH.store.setListingGroup(draggedListingId, folder.dataset.id).then(() => PH.panel.refresh());
+      else if (!row) removeFromGroup(draggedListingId);
+      else if (row.dataset.listingId !== draggedListingId) groupListings(draggedListingId, row.dataset.listingId);
     });
   }
 
@@ -689,7 +607,7 @@ PH.saved = (() => {
   function ungroupedDropZone() {
     const zone = el("div", { class: "ph-saved-ungroup-zone" },
       el("div", { class: "ph-saved-ungroup-zone-title", text: "Ungrouped" }),
-      el("div", { class: "ph-saved-ungroup-zone-sub", text: "Drop here to remove from group" })
+      el("div", { class: "ph-saved-ungroup-zone-sub", text: "Drop here to remove from folder" })
     );
 
     zone.addEventListener("dragover", (e) => {
@@ -719,9 +637,9 @@ PH.saved = (() => {
      collected with, so registering it per-render would leak a new one on
      every single Saved-tab refresh. Exists purely for a drop that lands
      completely outside the list's own bounds (over the compare modal,
-     another panel tab's own controls, anything) — a real report showed
-     that case specifically stuck on a "no-drop" cursor and did nothing,
-     since the browser rejects a drop whose dragover default was never
+     another panel tab's own controls, anything), which would
+     otherwise show a "no-drop" cursor and do nothing:
+     the browser rejects a drop whose dragover default was never
      prevented, and a list-scoped listener never sees a dragover that
      never entered its own subtree. wireGroupDrag's own drop listener
      calls stopPropagation whenever it handles a drop, so this never
@@ -735,41 +653,78 @@ PH.saved = (() => {
     if (ungroupDropWired) return;
     ungroupDropWired = true;
 
+    const buildBar = (e) => (dragBuild ? e.target.closest?.(".ph-bar-strip > .ph-build-top") : null);
     document.addEventListener("dragover", (e) => {
       if (!draggedListingId) return;
       e.preventDefault();
+      const bar = draggedHung ? null : buildBar(e);
+      document.querySelector(".ph-bar-strip > .ph-build-top")?.classList.toggle("ph-drop-target", Boolean(bar));
     });
 
     document.addEventListener("drop", (e) => {
       if (!draggedListingId) return;
       e.preventDefault();
       dragOutcomeHandled = true;
-      removeFromGroup(draggedListingId);
+      if (!buildBar(e)) removeFromGroup(draggedListingId);
+      else if (!draggedHung) addToBuild(draggedListingId);
     });
   }
 
-  /* Chaos is the below-divine unit for both games, via
-     PH.prices.smallUnitAmount — same as bookmarks.js's own copy of this
-     function. */
-  function formatChaosDelta(diff, version) {
-    const abs = Math.abs(diff);
-    const sign = diff > 0 ? "+" : "-";
-    const rate = PH.prices.currentRate();
-    return rate && abs >= rate.divineInChaos
-      ? `${sign}${PH.prices.formatDivine(abs / rate.divineInChaos)}`
-      : `${sign}${PH.prices.smallUnitAmount(abs, version)}`;
+  /* The build's items: dropping one on another puts it there, and anything
+     else dropped on them joins the build. */
+  function wireHungDrag(hung, context) {
+    wireListingDrag(hung);
+    const light = (sub) => {
+      for (const box of hung.querySelectorAll(".ph-sub")) box.classList.toggle("ph-drop-target", box === sub);
+    };
+    hung.addEventListener("dragover", (e) => {
+      if (!draggedListingId) return;
+      e.preventDefault();
+      const sub = e.target.closest(".ph-sub");
+      light(sub);
+      if (sub) return hung.classList.remove("ph-drop-target");
+      if (!draggedHung) return hung.classList.add("ph-drop-target");
+      const list = hung.querySelector(".ph-hung-list");
+      const row = [...list.children].find((n) => n.dataset.listingId === draggedListingId);
+      const over = e.target.closest("[data-listing-id]");
+      if (!row || !over || over === row) return;
+      const box = over.getBoundingClientRect();
+      const before = e.clientY < box.top + box.height / 2 ? over : over.nextSibling;
+      if (before !== row && before !== row.nextSibling) list.insertBefore(row, before);
+    });
+    hung.addEventListener("dragleave", (e) => {
+      if (hung.contains(e.relatedTarget)) return;
+      hung.classList.remove("ph-drop-target");
+      light(null);
+    });
+    hung.addEventListener("drop", async (e) => {
+      if (!draggedListingId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragOutcomeHandled = true;
+      const id = draggedListingId;
+      const sub = context.subs.find((s) => s.id === e.target.closest(".ph-sub")?.dataset.sub);
+      light(null);
+      if (sub) return PH.subfolders.file(id, sub, context.parents.find((f) => f.id === sub.parentId));
+      if (!draggedHung) return addToBuild(id);
+      if (hung.querySelector(`.ph-sub [data-listing-id="${CSS.escape(id)}"]`)) return PH.subfolders.unfile(id);
+      await PH.store.orderSavedListings([...hung.querySelectorAll(".ph-hung-list > [data-listing-id]")].map((n) => n.dataset.listingId));
+      PH.panel.refresh();
+    });
   }
 
-  /* Bulk clearing — "Clear all" / "Clear selected" / the per-row checkbox.
-     Both UI state, kept in memory like Bookmarks' own `editing`: not worth
-     persisting across a reload, and a listing you've checked in one game's
-     view has no visible checkbox in the other, so ids for a different game
-     can linger in here harmlessly until actually acted on ("Clear all"'s
-     confirm and "Clear selected" both filter down to the game currently on
-     screen before deleting anything). "Clear all" confirms first, since it
-     can wipe out everything at once; "Clear selected" acts immediately —
-     you already made the selection deliberately, one row at a time. */
-  let editing = null; // { kind: "clear-all" } | { kind: "rename-group", entryId } | null
+  async function addToBuild(id) {
+    if (!dragBuild) return;
+    PH.builds.setTray(true);
+    await PH.store.setListingGroup(id, null);
+    await PH.builds.assign({ kind: "listing", id }, dragBuild);
+  }
+
+  /* The Saved tab's UI state, kept in memory like Bookmarks' own `editing`
+     and not persisted across a reload. `selected` can hold ids from the other
+     game, which is harmless: "Delete all" and "Delete selected" both act only
+     on the game on screen. What they delete goes to the recycle bin. */
+  let editing = null; // { kind: "rename-group", entryId } | null
   const selected = new Set();
 
   /* The listing id currently mid-drag (see wireGroupDrag) — a plain
@@ -779,6 +734,8 @@ PH.saved = (() => {
      anyway before setData is worth calling. null outside of an active
      drag. */
   let draggedListingId = null;
+  let draggedHung = false; // whether it was picked up from the build's items
+  let dragBuild = null;    // the build whose bar takes a dropped listing
 
   /* Set by whichever drop handler actually processes a given drag — the
      list's own (onto a row, or onto open space), the standing ungroup
@@ -803,34 +760,24 @@ PH.saved = (() => {
      other. null before the first render. */
   let ungroupZoneEl = null;
 
-  /* The filter box and price-sort toggle, same in-memory-only treatment
-     as editing/selected above — not persisted, and reset to "show
-     everything, unsorted" on a fresh boot. Kept outside render() (rather
-     than as local state a fresh render would forget) so re-filtering or
-     re-sorting on input doesn't need a full PH.panel.refresh() — see
-     renderFilteredList, which updates just the list in place so the
-     filter <input> itself is never torn down and rebuilt mid-keystroke
-     (that would lose focus on every character typed). */
-  let filterText = "";
-  let sortDir = null; // null | "asc" | "desc" — cycles null -> asc -> desc -> null
 
-  /* Debounces the filter re-render — without it, every keystroke re-groups
-     and re-sorts the whole game-scoped list and rebuilds the DOM for it,
-     which gets janky once there are hundreds of saved listings. filterText
-     itself still updates on every keystroke (so the eventual render always
-     reflects the latest text, and Cancel/Clear-style reads of it elsewhere
-     stay live); only the expensive re-render is delayed. */
-  let filterDebounceTimer = null;
-  const FILTER_DEBOUNCE_MS = 150;
-
-  function setEditing(next) {
+  /* A new folder left unnamed, by Cancel or by moving on, is discarded. */
+  async function setEditing(next) {
+    const left = editing?.fresh && editing.entryId !== next?.entryId ? editing.entryId : null;
     editing = next;
+    if (left) await PH.store.discardEmptyGroup(left);
     PH.panel.refresh();
   }
 
-  function toggleSelected(id, checked) {
-    checked ? selected.add(id) : selected.delete(id);
-    PH.panel.refresh();
+  const searchable = (listing) => Boolean(listing.itemText) && listing.location?.version === "2";
+
+  /* Marked in place, so that selecting doesn't redraw the list. */
+  let repaintPicked = () => {};
+  function pick(id, row) {
+    if (PH.panel.tab() !== "saved") return; // selection is Saved's alone
+    selected.has(id) ? selected.delete(id) : selected.add(id);
+    row.classList.toggle("ph-saved-picked", selected.has(id));
+    repaintPicked();
   }
 
   /* ---------------------------------------------------- the save button ---- */
@@ -852,20 +799,21 @@ PH.saved = (() => {
       /* A sibling after .btns, not a child of it — .btns is a tight flex
          row of the trade site's own buttons with no room to spare, which is
          why a 4th button squeezed in there rendered nearly invisible. Its
-         own line below reads much better. Starts as "Save Listing" for
+         own line below reads much better. Starts as "Save" for
          every row regardless of whether it's already saved — syncSaveButtons
          right below corrects that in one pass rather than duplicating the
          "is this already saved" check here too. */
       buttons.after(el("button", {
         type: "button",
         class: "ph-save-btn",
-        title: "Save this listing",
+        title: "Save this item",
+        "aria-label": "Save this item",
         onclick: (e) => {
           e.preventDefault();
           e.stopPropagation();
           captureListing(row);
         },
-      }, "Save Listing"));
+      }, PH.ui.icon("disk")));
     }
 
     await syncSaveButtons();
@@ -907,27 +855,62 @@ PH.saved = (() => {
     if (!buttons.length) return;
 
     const saved = await PH.store.getSavedListings();
+    const build = await savingTo();
 
     for (const btn of buttons) {
       const row = btn.closest("div.row[data-id]");
       const match = row ? matchingListing(saved, row) : null;
-      const already = match && match.sourceId === row.dataset.id ? "Saved" : match ? "Already saved" : null;
+      /* For a build, one already saved can still be added to it. */
+      const already = !match ? null : build ? (PH.builds.isSame(match.solvedBuild, build) ? `On ${build.name}` : null)
+        : match.sourceId === row.dataset.id ? "Saved" : "Already saved";
 
-      btn.textContent = already ?? "Save Listing";
+      const hint = already ?? (!build ? "Save this item" : match ? `Add to ${build.name}` : `Save to build: ${build.name}`);
+      PH.ui.tip(btn, hint);
+      btn.setAttribute("aria-label", hint);
       btn.disabled = Boolean(already);
       btn.classList.toggle("ph-save-btn-saved", Boolean(already));
+      if (match) await refreshListing(match, row);
     }
   }
 
-  /* Every field captureListing and capturePendingPrice both need off a
-     live result row — pulled out once so a re-search (capturePendingPrice)
-     refreshes exactly the same fields a fresh save would capture, rather
-     than a hand-picked subset that quietly drifts from captureListing over
-     time. `priced` is included as-is (not spread into the returned object)
-     since the two callers use it differently — captureListing seeds
-     priceHistory's first entry from it, capturePendingPrice hands it to
-     pushSavedListingPrice's own dedup path — neither wants it as a stored
-     field on the listing itself. */
+  /* The build a result is saved to: the one on screen, while the Builds tab is. */
+  async function savingTo() {
+    if (PH.panel.tab?.() !== "builds" || PH.location.current().version !== "2") return null;
+    return (await PH.builds.target()).build;
+  }
+
+  /* Brings a saved listing up to date from its row, when the row is in view:
+     a changed price, and item text the save lacks. A rare's name is its own,
+     so name and seller identify it for the text; the price belongs to the
+     very listing that was saved. */
+  async function refreshListing(saved, row) {
+    const same = saved.sourceId === row.dataset.id;
+    let changed = false;
+
+    const priced = same ? PH.prices.readRowPrice(row) : null;
+    const last = saved.priceHistory?.[saved.priceHistory.length - 1];
+    if (priced && (priced.amount !== last?.amount || priced.currency !== last?.currency)) {
+      const entry = { ...priced, capturedAt: new Date().toISOString() };
+      (saved.priceHistory ??= []).push(entry);
+      await PH.store.pushSavedListingPrice(saved.id, entry);
+      changed = true;
+    }
+
+    if (PH.craft.needsReload(saved) && (same || saved.rarity === "rare") && row.querySelector(".item-popup__content")) {
+      const itemText = PH.itemButtons.itemText(row);
+      if (itemText && itemText !== saved.itemText && !PH.craft.needsReload({ ...saved, itemText })) {
+        saved.itemText = itemText;
+        await PH.store.updateSavedListingSnapshot(saved.id, { itemText });
+        changed = true;
+      }
+    }
+
+    if (changed) PH.panel.refresh();
+  }
+
+  /* Every field captureListing needs off a live result row. `priced` is
+     returned beside the fields rather than in them: it seeds priceHistory's
+     first entry and is not stored as a field of its own. */
   function snapshotFromRow(row) {
     const priced = PH.prices.readRowPrice(row);
     const { name, type } = itemNameType(row);
@@ -951,12 +934,16 @@ PH.saved = (() => {
         mods: modLines(row),
         properties: itemProperties(row),
         additionalStats: itemAdditionalStats(row),
+        /* What Solved Exile reads, for comparing from the Builds tab. */
+        itemText: PH.location.current().version === "2" && row.querySelector(".item-popup__content")
+          ? PH.itemButtons.itemText(row)
+          : null,
       },
     };
   }
 
   async function captureListing(row) {
-    const page = PH.location.current();
+    const page = PH.location.shown();
     const { priced, fields } = snapshotFromRow(row);
 
     const listing = {
@@ -971,19 +958,30 @@ PH.saved = (() => {
        even if the button was somehow still clickable despite
        syncSaveButtons (e.g. storage changed in another tab, or this
        click landed twice, in the instant between render and click). */
+    const build = await savingTo();
     const saved = await PH.store.saveSavedListingUnlessDuplicate(
       listing,
       (l) => matchingListing([l], row) != null
     );
     if (!saved) {
-      toast("Already saved.");
+      const match = build && matchingListing(await PH.store.getSavedListings(), row);
+      if (match && !PH.builds.isSame(match.solvedBuild, build)) await joinBuild(match, build);
+      else toast("Already saved.");
       syncSaveButtons();
       return;
     }
 
-    toast(`Saved “${saved.title ?? "listing"}”`);
+    if (build) await PH.builds.assign({ kind: "listing", id: saved.id }, build);
+    else toast(`Saved “${saved.title ?? "item"}”.`);
     PH.panel.refresh();
     syncSaveButtons();
+  }
+
+  /* An item is on one build, so moving it off another is asked first. */
+  async function joinBuild(listing, build) {
+    if (listing.solvedBuild && !await PH.ui.confirmNearby(
+      `Move this item from ${listing.solvedBuild.name} to ${build.name}?`, "Move", "Keep")) return;
+    await PH.builds.assign({ kind: "listing", id: listing.id }, build);
   }
 
   /* "listed 5 minutes ago" -> an approximate ISO timestamp, computed once
@@ -1042,7 +1040,7 @@ PH.saved = (() => {
      confirmed to use the same tag) rather than a class/color guess. */
   function isCorrupted(row) {
     return [...row.querySelectorAll(".item-popup__content *")]
-      .some((node) => node.children.length === 0 && node.textContent.trim() === "Corrupted");
+      .some((node) => node.children.length === 0 && /^(Twice )?Corrupted$/.test(node.textContent.trim()));
   }
 
   /* GGG's own rarity class on the item popup itself — "unique" and
@@ -1053,10 +1051,8 @@ PH.saved = (() => {
      independently seen — inferred, not guessed blind, and read generically
      here (whatever suffix actually follows item-popup--) rather than
      hardcoded to only the confirmed values, so an unconfirmed one still
-     comes through correctly instead of silently reading as null. Used by
-     rebuildSearch to skip the broken name/type fields for magic/rare
-     (see the long comment there) and to keep the auto-grouping rule
-     ("group by type alone" for magic/rare, by full title otherwise). */
+     comes through correctly instead of silently reading as null.
+     Automatic grouping depends on it. */
   function itemRarity(row) {
     const popup = row.querySelector(".item-popup");
     const rarityClass = [...(popup?.classList ?? [])].find((c) => c.startsWith("item-popup--"));
@@ -1073,15 +1069,8 @@ PH.saved = (() => {
     return lines.join(" ") || null;
   }
 
-  /* Same header lines as itemTitle, but kept apart rather than joined —
-     GGG's trade API takes a unique's flavour name and its base type as two
-     separate fields (query.name / query.type), not one combined string.
-     A magic/rare item has no separate flavour-name line — just one line
-     mixing its rolled affix words with the base type ("Weaponmaster's
-     Infernal Sword") — which lands in `type` below same as a normal item's
-     single plain-type line would, but is NOT a real, usable base type;
-     rebuildSearch knows to skip both fields entirely for those two
-     rarities rather than send that string to the trade API as-is. */
+  /* Same header lines as itemTitle, kept apart: a unique's name and its base
+     type. A magic or rare item's single line lands in `type`. */
   function itemNameType(row) {
     const lines = [...row.querySelectorAll(".item-popup__header-line")]
       .map((line) => line.textContent.trim())
@@ -1099,14 +1088,8 @@ PH.saved = (() => {
   /* Implicit and explicit mods both use this shape; the rolled value is
      already substituted into the rendered text (e.g. "+89 to all
      Attributes"). Each mod's { id, text, value, kind, range, affix }: id
-     is the stat's own internal id (from its data-field attribute, not
-     its text) that GGG's search API filters on — note that id's own
-     leading category ("implicit"/"explicit"/"crafted"/"enchant"/
-     "fractured"/...) is read straight from that same attribute
-     regardless of whether this function's own kind detection below
-     recognizes that category, so rebuildSearch's statFilters (see
-     statCategory/statHash there) can key off it even for mod types this
-     doesn't classify by kind yet. value is a best-effort read of the
+     is the stat's own internal id, from its data-field attribute. value
+     is a best-effort read of the
      rendered text's own number(s): dualRangeAverage handles a two-number
      mod like "Adds 45 to 75 Physical Damage" (the average of both, 60,
      not either endpoint — confirmed wrong before against a real working
@@ -1300,10 +1283,9 @@ PH.saved = (() => {
      category — see the note on SPECIAL_PROPERTIES below), and everything
      else (Quality, plus Armour/Evasion Rating/Energy Shield when there's
      no itemPopupAdditional value to prefer instead — see below) — GGG's
-     own popup visually groups these as separate blocks (per a direct
-     side-by-side comparison against our own rendering, including a real
-     screenshot specifically calling out Intangibility as needing its own
-     group rather than sitting with Quality/defenses), even though
+     own popup visually groups these as separate blocks
+     (Intangibility in a group of its own rather than with
+     Quality/defenses), even though
      itemProperties captures them as one flat, undistinguished, DOM-order
      list. Matched by each entry's own leading label text rather than a
      DOM selector, since itemProperties has already flattened everything
@@ -1381,8 +1363,7 @@ PH.saved = (() => {
   /* The full property display for one listing — up to four visually
      separated groups, joined by a *small* divider rather than the more
      prominent one between implicit/explicit mods (ph-item-divider-small
-     vs ph-item-divider), per an explicit ask to match GGG's own lighter
-     touch specifically here: Item Level/Requires Level, then
+     vs ph-item-divider), matching GGG's own lighter touch here: Item Level/Requires Level, then
      Intangibility (see SPECIAL_PROPERTIES), then Quality (plus Armour/
      Evasion Rating/Energy Shield when there's nothing more specific to
      show instead — see splitBaseProperties), then the itemPopupAdditional
@@ -1397,8 +1378,8 @@ PH.saved = (() => {
      renderMod callback for the same reason. */
   /* Enchant mods ("8% increased Explicit Physical Modifier magnitudes",
      weapon/helm enchantments, ...) belong in the header block as their
-     own divided group, not mixed into the regular mods list below — per
-     an explicit ask, the same treatment Intangibility already gets.
+     own divided group, not mixed into the regular mods list below, the
+     same treatment Intangibility gets.
      Detected via mod.kind === "enchant" (see modLines — an id-prefix
      signal confirmed real via a captured network request, not a guessed
      CSS class). Property-shaped (value: null — an enchant isn't meant to
@@ -1430,8 +1411,7 @@ PH.saved = (() => {
     if (itemClassText(listing) != null) properties = properties.slice(1);
     const { levelInfo, special, stats } = splitBaseProperties(properties, additionalStats.length > 0);
     const enchants = enchantEntries(listing);
-    /* Each group's own color, matching GGG's own item popup (per a real
-       side-by-side comparison) — special is Intangibility-only today
+    /* Each group's own color, matching GGG's own item popup — special is Intangibility-only today
        (see SPECIAL_PROPERTIES), so its own green applies to that; enchant
        gets the same blue family GGG uses for it. Neither is pixel-sampled
        from a real screenshot the way the mod-text colors below started
@@ -1516,106 +1496,10 @@ PH.saved = (() => {
     return Number.isFinite(n) ? { min: n, max: n } : null;
   }
 
-  /* ------------------------------------------------ search this exact item ---- */
-  /*
-     "Search this exact item" calls GGG's own trade-search API
-     (pathofexile.com/api/trade/search/<league>, or /api/trade2/... for a
-     PoE2 listing — same request/response shape, just the PoE2 host path
-     from location.js's own buildUrl) directly and opens the real results —
-     not a prefilled query you still have to finish yourself. This
-     is a deliberate, narrow exception to this project's usual "never touch
-     an undocumented endpoint" rule (real precedent from Awakened PoE Trade
-     and PoE-Overlay-Community-Fork, confirmed by reading their actual
-     source, and a deliberate decision rather than an assumption). The
-     rules that keep this narrow:
+  /* ------------------------------------------------------- signed rolls ---- */
 
-       - Only ever called from here, in direct response to a click — never
-         polled, never batched, never on a timer.
-       - Runs in THIS content script, not the service worker — the target
-         is pathofexile.com itself, which this script is already running
-         on, so the request is same-origin (automatic cookies, no CORS,
-         no new host_permissions entry needed). That's the one exception to
-         "network calls go in the service worker" — poe.ninja still isn't
-         reachable this way.
-       - Rate-limited against GGG's own response headers (rateLimitCooldown
-         below), refusing new calls with a toast rather than retrying
-         silently, mirroring PoE-Overlay-Community-Fork's own
-         TradeRateLimitService.
-       - /api/trade/fetch is never called from here. The results tab's own
-         page load makes that request, and its rate-limit headers reach the
-         tradeFetchCooldown/rate-limit pill through the service worker's
-         read-only header listener like every other trade request.
-
-     Each stat filter's min AND max are both set to the exact rolled value
-     (not just a minimum) — the tightest possible match, since the goal is
-     relocating one specific item, not browsing similar ones. See
-     buildStatFilters for how those per-mod values are actually turned
-     into filters — not simply one-to-one, since GGG's own search merges
-     some same-stat mods together. When there are no stats to filter on
-     at all (unidentified, or nothing rolled that had both a stat id and
-     value), the seller's account is added as a filter instead, to keep
-     name/type-only results narrowed to one listing — see the
-     trade_filters.account note further down. */
-
-  /* mod.id's own leading category ("explicit", "crafted", "implicit",
-     "enchant", "fractured", ...) and the stat hash after it — both read
-     straight off the id string itself (see modLines), not off mod.kind,
-     since this needs to work for categories this project doesn't
-     classify by kind/CSS-class at all yet (crafted, enchant, fractured).
-     "stat_1509134228" for a "explicit.stat_1509134228" id, "explicit" for
-     its category. */
-  function statHash(id) {
-    const i = id.indexOf(".");
-    return i === -1 ? id : id.slice(i + 1);
-  }
-  function statCategory(id) {
-    const i = id.indexOf(".");
-    return i === -1 ? null : id.slice(0, i);
-  }
-
-  /* GGG's own search doesn't treat every distinct mod as its own filter
-     one-for-one — confirmed via a real side-by-side comparison the
-     developer ran against GGG's own working search for the same item:
-     when an item has the same underlying stat rolled from two different
-     mod categories at once (e.g. a real explicit "+65% increased
-     Physical Damage" affix AND a separately bench-crafted "+138%
-     increased Physical Damage" mod — two genuinely different lines on
-     the item, both real, sharing one stat hash under the hood), GGG's
-     search doesn't filter on them as two independent id:value pairs; it
-     merges them into one filter, using the explicit category's own id
-     with their SUMMED value (203, not 65 and 138 pinned separately).
-     Sending them as two separate exact pins is exactly the shape of bug
-     real testing caught: an AND query with two filters that could never
-     both be true for the same real listing, since no listing's own
-     explicit-only reading would be 65 *and* its crafted-only reading
-     138 the way two independent id:value filters demand — GGG's own
-     search just doesn't split it that way to begin with.
-
-     Grouped by hash (see statHash) since that's what actually identifies
-     "the same underlying stat" regardless of which category produced it;
-     within a group, the explicit category's own id is preferred when
-     present (the one confirmed case), falling back to whichever mod
-     happened to be captured first for any other combination this hasn't
-     been tested against — better than guessing at a different rule with
-     no evidence for it either way. A group of one behaves exactly as
-     before (its own id, its own value, unchanged). */
-  /* A "N% reduced X" mod's rendered text carries no sign (modRollValue only
-     ever reads a plain positive number off it — see modLines), but stat
-     filters are always framed in the positive on the trade site too
-     ("increased"/"reduced" share one underlying stat id, and it's the
-     numeric value's own sign that says which), so a reduced roll needs to
-     go to GGG's search as a negative number or it's asking for the exact
-     opposite of what's on the item — the bug a real screenshot caught
-     ("34% reduced Presence Area of Effect" filtered as min=max=34 instead
-     of -34). mod.range (see parseModRoll) already carries the real signed
-     bounds straight from GGG's own display (e.g. [-40, -20] for a reduced
-     stat), so a value that only fits the range once negated is flipped —
-     same technique modQuality below already uses for the compare modal's
-     roll-quality bar, pulled out here so both places (and both games —
-     this is DOM-driven, not PoE1/PoE2-specific) share one fix instead of
-     two copies drifting apart. A mod with no captured range (a legacy
-     saved listing from before range was tracked) is left as-is — nothing
-     to compare its sign against, same as before this fix. */
+  /* A "N% reduced X" modifier's text carries no sign, while its range is
+     signed. A value that only fits the range once negated is flipped. */
   function signedModValue(mod) {
     const { value, range } = mod;
     if (value == null || !range) return value;
@@ -1624,482 +1508,66 @@ PH.saved = (() => {
     return value;
   }
 
-  function buildStatFilters(mods) {
-    const eligible = mods
-      .filter((mod) => typeof mod === "object" && mod?.id && mod.value != null)
-      .map((mod) => ({ ...mod, value: signedModValue(mod) }));
+  /* -------------------------------------------------------------- render ---- */
 
-    const byHash = new Map();
-    for (const mod of eligible) {
-      const hash = statHash(mod.id);
-      if (!byHash.has(hash)) byHash.set(hash, []);
-      byHash.get(hash).push(mod);
+  /* The open build's folders, and the sub-folders its items are filed in. */
+  function buildContext(folders, pageLocation, lastSeenLeagues, openBuild) {
+    const parents = openBuild ? folders.filter((f) => f.version === "2" && !f.archivedAt
+      && !f.parentId && PH.builds.isSame(f.solvedBuild, openBuild)) : [];
+    const subs = parents.flatMap((f) => PH.subfolders.childrenOf(folders, f.id));
+    const filed = (l) => subs.some((s) => s.id === l.folderId) && PH.builds.isSame(l.solvedBuild, openBuild);
+    return { pageLocation, lastSeenLeagues, folders, openBuild, parents, subs, filed };
+  }
+
+  /* The same folder the build has on Bookmarks, holding its saved items. */
+  function hungFolder(context, forThisGame, hung, look, pinned = false) {
+    const { parents, subs, filed } = context;
+    const main = parents.find((f) => f.color) ?? parents[0]; // as the nameplate chooses
+    const worn = look.find((f) => f.color) ?? look[0]; // the build's own, with no folder linked
+    const { cls, style } = PH.icons.folderTint(worn?.color, true, worn?.rows, worn?.font, worn?.second);
+    /* What opens from these items wears the build's colors. */
+    context = { ...context, dress: { cls, style, shade: worn?.color ?? PH.icons.usualLook().color ?? null } };
+    const own = el("div", { class: "ph-folder-body ph-hung-list" }, ...hung.map((l) => listingRow(l, context)));
+    const folder = el("div", { class: `ph-folder ph-folder-built${cls}`, style }, own);
+    const drop = el("div", { class: "ph-hung ph-hung-saved" }, folder);
+    const slotOf = (sub) => (sub?.piece?.slot ? PH.subfolders.slotKey(sub.piece) : null);
+    for (const sub of subs) {
+      const members = forThisGame.filter((l) => l.folderId === sub.id && filed(l));
+      /* What the slot's price is the cheapest of: those in another sub-folder for
+         it too, and only what the total can count. */
+      const choices = slotOf(sub) && forThisGame.filter((l) => filed(l) && worth(l) > 0
+        && slotOf(subs.find((s) => s.id === l.folderId)) === slotOf(sub));
+      own.append(subBox(sub, parents.find((f) => f.id === sub.parentId), members, context, choices));
     }
+    /* On Saved it is pinned to the foot of a long list, as Bookmarks' Register
+       row is. */
+    if (main) own.append(el("div", { class: `ph-sub-actions${pinned ? " ph-folder-add" : ""}` }, PH.subfolders.addButton(main, "wide")));
+    wireHungDrag(drop, context);
+    return drop;
+  }
 
-    return [...byHash.values()].map((group) => {
-      const id = group.find((m) => statCategory(m.id) === "explicit")?.id ?? group[0].id;
-      const value = group.reduce((sum, m) => sum + m.value, 0);
-      return { id, value: { min: value, max: value } };
+  /* A build's items and sub-folders, for the Builds tab's folder of them. */
+  async function buildItems(build) {
+    const { savedListings: listings, leagues, folders } = await PH.store.readAll();
+    const pageLocation = PH.location.current();
+    /* Items shown as being on the build: looked at, searched and crafted here,
+       and managed elsewhere. */
+    const context = { ...buildContext(folders, pageLocation, leagues, build), onBuild: true };
+    const forThisGame = listings.filter((l) => (l.location?.version ?? "1") === pageLocation.version);
+    const hung = forThisGame.filter((l) => PH.builds.isSame(l.solvedBuild, build) && !context.filed(l));
+    dragBuild = build;
+    return hungFolder(context, forThisGame, hung, await PH.builds.lookOf(build, folders));
+  }
+
+  /* One gradient across a row of small buttons: each is told which slice of
+     it to show. */
+  function sweep(tools) {
+    const icons = [...tools.querySelectorAll(".ph-icon-btn:not(.ph-rerun-link)")];
+    icons.forEach((b, i) => {
+      b.style.setProperty("--i", i);
+      b.style.setProperty("--n", icons.length);
     });
   }
-
-  const TRADE_API_HOST = "https://www.pathofexile.com";
-
-  async function rebuildSearch(listing) {
-    const version = listing.location?.version ?? "1";
-
-    const league = listing.league;
-    if (!league) {
-      toast("No league recorded for this listing — can't search.", { error: true });
-      return;
-    }
-
-    /* Set on every real search attempt now, not just a zero-result one —
-       per an explicit ask, the listing you just searched for should be
-       the one render() scrolls to and briefly highlights next, the same
-       way it already did for "this item's gone, remove it?", every time
-       you click Search this exact item (including the compare modal's own
-       Find Item button), not only when something's wrong with it. */
-    pendingFocusListingId = listing.id;
-
-    const statFilters = buildStatFilters(listing.mods ?? []);
-
-    const request = {
-      query: {
-        status: { option: "any" },
-        stats: [{ type: "and", filters: statFilters }],
-        filters: {},
-      },
-      sort: { price: "asc" },
-    };
-    /* A magic or rare item's header is a single line combining its
-       (randomly rolled) affix words with the base type — e.g. "Weaponmaster's
-       Infernal Sword" or "Dragon Sever Infernal Sword" — not two separate
-       lines the way a unique's flavour name + base type are (itemNameType
-       above just takes that one line as-is for `type` when there's only
-       one). Sending that whole string as query.type doesn't match GGG's
-       base-type catalog (it's not a real type name), and query.name is
-       specifically for a unique's fixed flavour name, not a per-item
-       random rare name — so both silently returned nothing for magic/rare
-       listings. There's no reliable way to recover the bare base type
-       from that text (stripping affix words would mean maintaining our
-       own copy of every prefix/suffix in the game, which is exactly the
-       kind of guess this project avoids), so instead: skip name/type
-       entirely for these two rarities and lean on stats (already exact,
-       min=max) plus an explicit rarity filter to keep the tier narrowed. */
-    const isMagicOrRare = listing.rarity === "magic" || listing.rarity === "rare";
-    if (!isMagicOrRare) {
-      if (listing.name) request.query.name = listing.name;
-      if (listing.type) request.query.type = listing.type;
-    }
-
-    /* Without `identified`, an unidentified item's search would let
-       identified copies of the same base back into results too
-       ("identified: any" is the default) — statFilters above may still
-       include its implicit(s), but that alone doesn't rule out an
-       identified item that rolled the same implicit. Without `corrupted`,
-       an uncorrupted item with otherwise-identical stats (a common roll on
-       a popular base) can outrank the actual corrupted listing on price
-       and land as the "cheapest" result capturePendingPrice then captures,
-       silently overwriting a corrupted listing's own record with an
-       uncorrupted item's fields — exactly what happened before this filter
-       existed. Both filter keys/shapes verified against
-       PoE-Overlay-Community-Fork's own reference trade-search request
-       (doc/poe/api_trade_search_request.json), not guessed. `corrupted` is
-       only ever asserted true — a listing saved before the field existed
-       has it undefined, not false, and an uncorrupted item has no
-       comparable "prove a negative" identifier worth filtering on the way
-       corrupted itself is. */
-    const miscFilters = {};
-    if (listing.unidentified) miscFilters.identified = { option: "false" };
-    if (listing.corrupted) miscFilters.corrupted = { option: "true" };
-    if (Object.keys(miscFilters).length) {
-      request.query.filters.misc_filters = { filters: miscFilters };
-    }
-
-    /* Same reference doc, filters.type_filters.filters.rarity — stands in
-       for the name/type narrowing magic/rare listings don't get above. */
-    if (isMagicOrRare) {
-      request.query.filters.type_filters = { filters: { rarity: { option: listing.rarity } } };
-    }
-
-    /* Seller account is only added when there are NO real stat filters at
-       all to narrow the search with — real testing showed adding it
-       *alongside* stat filters (an earlier version also added it for
-       every unidentified/magic/rare listing, regardless of whether
-       statFilters actually had anything in it) made the combined AND
-       query too strict and could return zero results for an item
-       confirmed to still be listed, since it's now demanding an exact
-       stat match AND an exact account-name match at once rather than
-       letting the already-exact stats stand on their own. Unidentified/
-       magic/rare listings almost always still have real stat filters
-       (implicits at minimum), so they'll rarely reach this at all; it's
-       specifically for the case stats alone can't narrow anything — same
-       technique Path of Building's own trade-query code uses for exactly
-       this ("apply trader name... this should make false positives
-       extremely unlikely" — TradeQuery.lua) and the same filter the trade
-       site's own "Trade Filters" > Seller Account UI sets when ticked. */
-    if (listing.seller && statFilters.length === 0) {
-      request.query.filters.trade_filters = { filters: { account: { input: listing.seller } } };
-    }
-
-    /* Opened synchronously, before the fetch below — browsers can silently
-       drop a popup once too much time has passed since the click that
-       triggered it. We navigate this tab to the real results once they're
-       ready, rather than opening the final URL directly. */
-    const resultTab = window.open("about:blank", "_blank");
-
-    /* about:blank's default background is plain white, which flashes
-       bright against everything else here being dark for however long the
-       search takes to come back. Same origin as this tab in Chrome (we
-       just opened it ourselves), so writing a dark background straight
-       into it before navigating away is safe there — no CORS/cross-origin
-       restriction applies. Firefox is the real exception, not "every
-       browser": confirmed live (a real SecurityError, "Permission denied
-       to access property 'document' on cross-origin object") that a
-       content script's own window.open("about:blank") gets a window
-       Firefox treats as cross-origin to the content script specifically —
-       a known Firefox bug (Bugzilla #1387109), not a mistake in this
-       code — even though it's genuinely same-origin, and even though a
-       normal (non-extension) page script opening the exact same
-       about:blank window would never hit this. try/catch rather than a
-       Firefox version check: this is the only thing in this whole flow
-       .document access ever touches, so swallowing just this one failure
-       is simpler and more robust than detecting Firefox up front, and it
-       degrades harmlessly — plain about:blank instead of the dark
-       background — while everything past this point in the function
-       (the actual search, the eventual real navigation) is untouched by
-       it either way. */
-    if (resultTab) {
-      try {
-        resultTab.document.write('<meta charset="utf-8"><body style="background:#1c1f26;margin:0"></body>');
-        resultTab.document.close();
-      } catch {}
-    }
-
-    const result = await searchTrade(request, league, version);
-    if (!result || result.error) {
-      /* Used to silently navigate this tab to a blank new-search page —
-         a real report ("sometimes it breaks if you click it a second
-         time, producing nothing in the search window") turned out to be
-         exactly this: searchTrade's own failure toast (rate limited,
-         network error, ...) lands in the *original* tab, not this new
-         one, so if this is the tab you're actually looking at (the usual
-         case, since it's the one that just opened), there was nothing at
-         all explaining why it's empty. A later report showed even
-         pointing at the original tab isn't enough — its toast auto-
-         dismisses well before you've switched back to look for it — so
-         searchTrade's own error message (see its own return there) is
-         shown directly here too, in Chrome — not just a generic pointer
-         to go find it elsewhere.
-
-         result?.error is always one of searchTrade's own hardcoded
-         strings today (never raw server text), but it's still assigned via
-         a real element's textContent rather than interpolated into the
-         write() markup — textContent can't be misread as HTML no matter
-         what ends up in that string later, which a template literal
-         can't promise on its own. Firefox's AMO linter flags exactly this
-         pattern (an unsanitized dynamic value passed to document.write)
-         even though nothing user-controlled reaches it today.
-
-         Wrapped the same way as the dark-background write above, for the
-         same Firefox reason — this .document access throws there too. On
-         Firefox this just closes the otherwise-permanently-blank tab
-         instead, relying on searchTrade's own toast (already shown in the
-         original tab, every failure branch) rather than a message that
-         can't be written here. */
-      if (resultTab) {
-        try {
-          const doc = resultTab.document;
-          doc.write(
-            '<meta charset="utf-8"><body style="background:#1c1f26;margin:0;color:#c9ccd3;font:14px sans-serif;padding:32px;line-height:1.6"><p>Search this exact item didn\'t go through.</p></body>'
-          );
-          const message = doc.createElement("p");
-          message.textContent = result?.error ?? "Check the original tab for why (rate limited, a network error, ...) and try again from there.";
-          doc.body.appendChild(message);
-          doc.close();
-        } catch {
-          try { resultTab.close(); } catch {}
-        }
-      }
-      return;
-    }
-
-    /* Lets the tab that's about to load record a price observation back
-       onto this listing once real results show — see the note above
-       capturePendingPrice. Skipped on a zero-result search: there's no
-       price to capture, and notePriceIfMatch/capturePendingPrice would
-       have nothing to read off an empty results page anyway. */
-    if (result.total > 0) {
-      await PH.store.setPendingPriceCapture(listing.id);
-    }
-
-    const url = PH.location.buildUrl({ version, type: "search", slug: result.id }, league);
-    if (resultTab) resultTab.location.href = url;
-    else window.open(url, "_blank", "noopener,noreferrer");
-
-    /* A real, well-formed search (exact name/type + every rolled mod
-       pinned min=max) coming back with zero results almost always means
-       the listing is gone — sold, or the seller delisted it — rather than
-       the search being too strict, since it's exactly this specific item's
-       own values. Still opens the (empty) results tab above so you can see
-       that for yourself; flagging it on the listing (rather than local UI
-       state) is what puts the "remove this?" prompt on its row in *that*
-       new tab too, not just this one — see setListingNoResults. */
-    if (result.total === 0) {
-      await PH.store.setListingNoResults(listing.id, true);
-      return;
-    }
-
-    toast(`Found ${result.total} matching listing${result.total === 1 ? "" : "s"}.`);
-  }
-
-  /* POSTs one search to GGG's trade API and returns { id, total, ids }
-     (ids being the matched listings' own ids, cheapest first per this
-     request's own sort — see rebuildSearch's request.sort) on success, or
-     { error: <message> }
-     on any failure — cooldown refusal, a network error, a non-2xx
-     response, or a malformed one. error is the same text the toast below
-     shows, just also handed back to the caller — a real report showed the
-     toast alone isn't enough, since it lands in this (the original) tab
-     while rebuildSearch's caller is usually already looking at the new
-     results tab it just opened, and a toast that's dismissed by the time
-     you switch back leaves nothing explaining why the search failed. */
-  async function searchTrade(request, league, version) {
-    const cooldown = await PH.store.getTradeSearchCooldown();
-    if (cooldown && Date.now() < cooldown) {
-      const waitSec = Math.ceil((cooldown - Date.now()) / 1000);
-      const error = `Rate limited by the trade site — try again in ${waitSec}s.`;
-      toast(error, { error: true });
-      return { error };
-    }
-
-    const base = version === "2" ? "trade2" : "trade";
-    /* league can be "poe2/Standard" (or "xbox/Legion") — a real "/" separating
-       the realm segment from the league name (see location.js's parsePath).
-       Plain encodeURIComponent(league) would escape that "/" to "%2F",
-       collapsing what the trade API expects as two path segments into one
-       malformed one — never triggered for PoE1 on PC (no realm prefix, so
-       identical output to before) but broke every PoE2 search. Splitting on
-       "/" first and encoding each part on its own fixes that without
-       touching how a slash-free PoE1 league name gets encoded — deliberately
-       not reusing PH.location.encodeSegment here, since that also un-escapes
-       "(" / ")" for the web-navigation URL buildUrl produces, an assumption
-       confirmed for that URL but not for this POST endpoint. */
-    const leaguePath = league.split("/").map(encodeURIComponent).join("/");
-    const url = `${TRADE_API_HOST}/api/${base}/search/${leaguePath}`;
-    let response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
-      });
-    } catch {
-      const error = "Couldn't reach the trade site's search API.";
-      toast(error, { error: true });
-      return { error };
-    }
-
-    const rateData = parseRateLimitHeaders(response.headers);
-    if (rateData) {
-      const blockedUntil = rateLimitCooldown(rateData);
-      if (blockedUntil) await PH.store.setTradeSearchCooldown(blockedUntil);
-      else reportRateLimitWarning(rateData, "search");
-      /* The rate-limit pill isn't updated here: the service worker reads
-         this same response's headers and stores them for it. */
-    }
-
-    if (!response.ok) {
-      const error = response.status === 429
-        ? "Rate limited by the trade site — try again shortly."
-        : `Trade search failed (HTTP ${response.status}).`;
-      toast(error, { error: true });
-      return { error };
-    }
-
-    const data = await response.json().catch(() => null);
-    if (!data?.id) {
-      const error = "Trade search returned no results id.";
-      toast(error, { error: true });
-      return { error };
-    }
-    return { id: data.id, total: data.total ?? 0, ids: data.result ?? [] };
-  }
-
-  /* GGG's rate-limit headers, per policy this response's request was
-     charged against (there can be several at once — e.g. one window for
-     "requests per few seconds", another for "requests per few minutes"):
-
-       x-rate-limit-rules: Account,Ip
-       x-rate-limit-account: 8:10:60,50:600:1800    "count:period(s):timeout(s)"
-       x-rate-limit-account-state: 3:10:0,12:600:0  "count:period(s):timeout(s-if-blocked)"
-
-     Used for searchTrade's own response, so its cooldown takes effect
-     before the call returns. (The service worker parses the same headers
-     on every trade response, including this one, for the rate-limit pill
-     and both endpoints' cooldowns.) Simplified from PoE-Overlay-Community-Fork's own
-     TradeRateLimitService: they track a full sliding-window ledger of past
-     request timestamps (needed since they call these endpoints far more
-     often than we do); we only ever make one call to either endpoint per
-     click, so it's enough to compute "the latest time any rule says we're
-     blocked until" and refuse new calls before then.
-
-     currentCount is checked against maxCount - 1, not maxCount, on
-     purpose: this only ever sees the budget as of the one response it's
-     given. For /api/trade/search specifically, rebuildSearch's own
-     results tab then loads that search's real results page, which makes
-     at least one more request of its own, whose effect on the budget
-     isn't known until after it lands. A real user screenshot confirmed the gap this margin closes:
-     three clicks reactively approved by an earlier (>= maxCount) version
-     of this check still hit GGG's own "Rate limit exceeded" error on the
-     results tab itself, meaning the budget was already exhausted by the
-     time each tab's own load ran, just not yet by the time our own prior
-     calls returned. Leaving one request of headroom unclaimed cools us
-     down a call earlier, before that invisible extra request has the
-     chance to be the one that tips a rule over. */
-  /* Flattens GGG's own rate-limit headers into one entry per rule per window
-     (a rule like "Account" or "Ip" can carry several windows at once, e.g.
-     "8 per 10s" and "50 per 600s"), plus the policy name (x-rate-limit-
-     policy, e.g. "trade-search-request-limit" — GGG's own label for which
-     budget this endpoint is charged against). Shared by rateLimitCooldown
-     and reportRateLimitWarning below. Returns null when the response
-     carries no rate-limit headers at all (calls that never hit a
-     rate-limited endpoint). */
-  function parseRateLimitHeaders(headers) {
-    const rules = headers.get("x-rate-limit-rules");
-    if (!rules) return null;
-
-    const entries = [];
-    for (const rule of rules.split(",").map((r) => r.trim().toLowerCase())) {
-      const limits = headers.get(`x-rate-limit-${rule}`)?.split(",") ?? [];
-      const states = headers.get(`x-rate-limit-${rule}-state`)?.split(",") ?? [];
-
-      for (let i = 0; i < limits.length && i < states.length; i++) {
-        const [maxCount, period, timeout] = limits[i].split(":").map(Number);
-        const [currentCount, , currentTimeout] = states[i].split(":").map(Number);
-        entries.push({ rule, maxCount, period, timeout, currentCount, currentTimeout });
-      }
-    }
-    return { policy: headers.get("x-rate-limit-policy") ?? "", entries };
-  }
-
-  function rateLimitCooldown({ entries }) {
-    const now = Date.now();
-    let latest = null;
-
-    for (const { maxCount, period, timeout, currentCount, currentTimeout } of entries) {
-      const blockedFor = currentTimeout > 0 ? currentTimeout : currentCount >= maxCount - 1 ? (timeout || period) : 0;
-      if (blockedFor <= 0) continue;
-
-      const until = now + blockedFor * 1000;
-      if (!latest || until > latest) latest = until;
-    }
-
-    return latest;
-  }
-
-  /* A softer, earlier signal than rateLimitCooldown's own hard stop —
-     mirrors Awakened PoE Trade's own proactive rate-limit UI, which warns
-     as any budget gets close rather than only once a call actually gets
-     refused; matched deliberately, since staying visually/behaviorally
-     distinct from APT isn't a goal for this project. Flags any rule
-     sitting exactly 2 requests from its own max — one more than
-     rateLimitCooldown's own -1 margin already treats as blocking, so this
-     fires a call earlier still, as a heads-up rather than a refusal (the
-     two margins can't both fire for the same rule on the same response,
-     since they're checking different remaining-headroom values). Shown as
-     a plain toast, not the error-styled one rateLimitCooldown's own
-     refusal uses, since nothing was actually refused yet. */
-  function reportRateLimitWarning({ entries }, label) {
-    const lines = [];
-    for (const { maxCount, period, currentCount } of entries) {
-      if (maxCount > 0 && maxCount - currentCount === 2) {
-        lines.push(`${currentCount}/${maxCount} per ${period}s`);
-      }
-    }
-
-    if (lines.length) {
-      toast(`Approaching the trade site's ${label} rate limit (${lines.join(", ")}) — slow down a little.`);
-    }
-  }
-
-  /* ------------------------------------------------------- price capture ---- */
-  /*
-     "Search this exact item" opens a new tab; once that tab actually shows
-     results, we record the cheapest one back onto the listing that sent us
-     there, so its price history reflects reality without you having to
-     manually re-save it — and, since snapshotFromRow re-reads the whole
-     row anyway, the rest of the listing's own captured fields (mods,
-     properties, rarity, icon, listedAt, ...) refresh the same way, so
-     seeing a fix or new field land doesn't require deleting and re-saving
-     by hand either. The handoff goes through PH.store.pendingPriceCapture
-     (a listing id) for the same reason as the search request itself: a
-     freshly opened tab has no other way to know which listing it came from.
-     initPriceCapture reads it once on boot and clears it immediately, so a
-     tab that was already sitting open can't also claim it. capturePendingPrice
-     is called from main.js's poll loop the same way PH.bookmarks.notePriceIfMatch
-     is — once real results are showing, once per visit — and reads the
-     page via PH.prices.cheapestRowOnPage (same comparison as
-     cheapestOnPage, which bookmarks uses, but also hands back the row
-     itself so the rest of its fields can be re-read too — see
-     PH.store.updateSavedListingSnapshot); nothing new is fetched or clicked
-     to make this happen. Dedup (only a genuine price change earns a new
-     history slot) comes for free from PH.store.pushSavedListingPrice
-     sharing nextPriceHistory with bookmark trades. */
-
-  let pendingPriceCapture = null; // saved listing id
-
-  async function initPriceCapture() {
-    const pending = await PH.store.getPendingPriceCapture();
-    if (!pending) return;
-
-    pendingPriceCapture = pending;
-    await PH.store.clearPendingPriceCapture();
-  }
-
-  async function capturePendingPrice() {
-    if (!pendingPriceCapture) return;
-    const id = pendingPriceCapture;
-    pendingPriceCapture = null; // once per visit, whether or not this finds a price
-
-    const row = PH.prices.cheapestRowOnPage();
-    if (!row) return;
-    const { priced, fields } = snapshotFromRow(row);
-    if (!priced) return;
-
-    /* A search's stat/rarity/corrupted filters narrow results to items
-       that LOOK the same, but "cheapest result on the page" and "the
-       listing we searched for" aren't guaranteed to be the same seller —
-       a different account can genuinely have an identical-looking item,
-       or the filters can still be imperfect for some case not yet
-       covered (this is exactly how a missing `corrupted` filter let an
-       uncorrupted item outrank a saved corrupted listing on price and get
-       captured in its place — fixed separately in rebuildSearch above,
-       but this check exists so the wrong item still can't silently
-       overwrite the right one even when some other filter gap turns up
-       later). Only blocks on a *known* mismatch — a listing with no
-       seller recorded yet (saved before `seller` existed) has nothing to
-       compare against, so that case still updates rather than being
-       stuck unable to ever refresh. */
-    const existing = (await PH.store.getSavedListings()).find((l) => l.id === id);
-    if (existing?.seller && fields.seller && existing.seller !== fields.seller) {
-      toast(`Cheapest match is from a different seller — skipped updating “${existing.title ?? "this listing"}”.`, { error: true });
-      return;
-    }
-
-    /* Refresh the whole snapshot (mods, properties, rarity, icon, ...),
-       not just the price — otherwise a listing only ever reflects what
-       parsing/fields existed the day it was originally saved, and seeing
-       an improved capture (a newly-added property, a fixed mod-kind bug)
-       requires deleting and re-saving it by hand. priceHistory itself
-       stays on pushSavedListingPrice's own dedup path, not this merge. */
-    await PH.store.pushSavedListingPrice(id, { ...priced, capturedAt: new Date().toISOString() });
-    await PH.store.updateSavedListingSnapshot(id, fields);
-    PH.panel.refresh();
-  }
-
-  /* -------------------------------------------------------------- render ---- */
 
   async function render(container) {
     /* One readAll() instead of four separate getters — each of those
@@ -2109,119 +1577,255 @@ PH.saved = (() => {
     const { savedListings: listings, leagues: lastSeenLeagues, savedGroups: groups, folders } =
       await PH.store.readAll();
     const pageLocation = PH.location.current();
-    const context = { pageLocation, lastSeenLeagues, folders };
+    /* The build the bar shows, for adding a listing to it in one click. */
+    const openBuild = pageLocation.version === "2" ? (await PH.builds.target()).build : null;
+    const context = buildContext(folders, pageLocation, lastSeenLeagues, openBuild);
+    const { subs, filed } = context;
+    dragBuild = openBuild;
 
     const forThisGame = listings.filter((l) => (l.location?.version ?? "1") === pageLocation.version);
 
-    if (forThisGame.length === 0) {
-      container.append(empty("No saved listings yet. Use the save button on a trade result to snapshot it here."));
+    /* A folder is named as soon as it is made. */
+    const newFolder = () => button("＋ New folder", {
+      class: "ph-btn ph-btn-primary ph-register ph-new-folder",
+      onClick: async () => {
+        const group = await PH.store.createSavedGroup("New folder", true);
+        setEditing({ kind: "rename-group", entryId: group.id, fresh: true });
+      },
+    });
+
+    if (forThisGame.length === 0 && !subs.length && !groups.some((g) => g.kept)) {
+      container.append(empty("No saved items yet. Use the save button on a trade result to snapshot it here."));
+      container.append(newFolder());
       return;
     }
 
-    container.append(clearToolbar(forThisGame));
-
-    if (editing?.kind === "clear-all") {
-      container.append(confirmRow(
-        `Remove all ${forThisGame.length} saved listing${forThisGame.length === 1 ? "" : "s"}? This can't be undone.`,
-        {
-          confirmLabel: "Clear all",
-          onConfirm: async () => {
-            const ids = forThisGame.map((l) => l.id);
-            await PH.store.deleteSavedListings(ids);
-            ids.forEach((id) => selected.delete(id));
-            setEditing(null);
-          },
-          onCancel: () => setEditing(null),
-        }
-      ));
-    }
-
+    const tray = PH.builds.trayOpen();
+    const hung = tray
+      ? forThisGame.filter((l) => hangs(l, openBuild) && !filed(l)) : [];
+    if (tray && (hung.length || subs.length)) container.append(hungFolder({ ...context, onBuild: true }, forThisGame, hung,
+      await PH.builds.lookOf(openBuild, folders), true));
     const list = el("div", { class: "ph-saved-list" });
     wireGroupDrag(list);
-    container.append(searchSortToolbar(forThisGame, groups, context, list));
-    renderFilteredList(list, forThisGame, groups, context);
+    renderList(list, forThisGame, groups, context, await PH.store.getSavedOrder());
     container.append(list);
+    container.append(newFolder());
 
     ungroupZoneEl = ungroupedDropZone();
     container.append(ungroupZoneEl);
-
-    if (pendingFocusListingId) focusListingOnNextPaint(pendingFocusListingId);
+    container.append(listTools(forThisGame));
   }
 
-  /* Scrolls a listing's row into view and briefly highlights it — the
-     `container` this render() call just built is still a detached
-     scratch element at this point (see renderBody in panel.js), not yet
-     swapped into the live page, so scrollIntoView here would do nothing;
-     requestAnimationFrame defers this to the next paint, by which point
-     that swap (a synchronous .then() callback right after this render()
-     call resolves) has already happened. Doesn't try to expand a
-     collapsed group the listing might be inside — a real gap, not
-     handled here — so this can still silently find nothing in that case. */
-  function focusListingOnNextPaint(listingId) {
-    pendingFocusListingId = null;
-    requestAnimationFrame(() => {
-      const row = document.querySelector(`.ph-saved-row[data-listing-id="${CSS.escape(listingId)}"]`);
-      if (!row) return;
-      row.scrollIntoView({ block: "center", behavior: "smooth" });
-      row.classList.add("ph-saved-row-focus");
-      setTimeout(() => row.classList.remove("ph-saved-row-focus"), 1600);
-    });
+  /* A bar at the foot of the panel; its menu slides up over the list and holds
+     the ways to delete several items at once. */
+  let toolsOpen = false;
+  let closeTools = null;
+  function listTools(forThisGame) {
+    const root = el("div", { class: toolsOpen ? "ph-backup ph-backup-open" : "ph-backup" });
+    const title = el("span", { text: "Bulk Delete" });
+    const toggle = el("button", {
+      type: "button",
+      class: "ph-backup-toggle",
+      "aria-expanded": String(toolsOpen),
+      onclick: () => setOpen(!toolsOpen),
+    }, title, el("span", { class: "ph-backup-chevron", text: "▴" }));
+    function setOpen(open) {
+      toolsOpen = open;
+      root.classList.toggle("ph-backup-open", open);
+      toggle.setAttribute("aria-expanded", String(open));
+    }
+
+    let clearing = clearToolbar(forThisGame);
+    const menu = el("div", { class: "ph-backup-menu" }, clearing);
+
+    const tally = el("span");
+    const pill = el("div", { class: "ph-picked-pill" }, tally,
+      PH.ui.iconButton("✕", {
+        title: "Clear selection",
+        class: "ph-picked-clear",
+        onClick: () => {
+          selected.clear();
+          for (const row of document.querySelectorAll("#ph-panel .ph-saved-picked")) row.classList.remove("ph-saved-picked");
+          repaintPicked();
+        },
+      }));
+    const count = () => forThisGame.filter((l) => selected.has(l.id)).length;
+    const paintPill = () => {
+      pill.hidden = !count();
+      tally.textContent = `${count()} Item${count() === 1 ? "" : "s"} Selected`;
+    };
+    paintPill();
+    repaintPicked = () => {
+      paintPill();
+      const next = clearToolbar(forThisGame);
+      clearing.replaceWith(next);
+      clearing = next;
+    };
+    root.append(pill, menu, toggle);
+
+    /* A click anywhere else, or Escape, puts the menu away. */
+    closeTools?.abort();
+    closeTools = new AbortController();
+    const { signal } = closeTools;
+    document.addEventListener("click", (e) => {
+      if (toolsOpen && !e.composedPath().includes(root) && !e.target.closest?.(".ph-ask")) setOpen(false);
+    }, { capture: true, signal });
+    document.addEventListener("keydown", (e) => {
+      if (toolsOpen && e.key === "Escape") setOpen(false);
+    }, { signal });
+    return root;
   }
 
-  /* Filter box + price-sort toggle. Both write straight to `list` via
-     renderFilteredList rather than going through PH.panel.refresh() —
-     refresh tears down and rebuilds the whole tab from scratch, which
-     would recreate this very <input> on every keystroke and throw away
-     focus/cursor position mid-type. Updating just the list in place
-     leaves the input (and the sort button's own label) untouched, so
-     typing feels normal. */
-  function searchSortToolbar(forThisGame, groups, context, list) {
-    const input = el("input", {
-      type: "text",
-      class: "ph-input",
-      placeholder: "Filter saved listings…",
-      value: filterText,
-      oninput: (e) => {
-        filterText = e.target.value;
-        clearTimeout(filterDebounceTimer);
-        filterDebounceTimer = setTimeout(
-          () => renderFilteredList(list, forThisGame, groups, context),
-          FILTER_DEBOUNCE_MS
-        );
-      },
-    });
-
-    const sortBtn = button(sortLabel(sortDir), {
-      title: "Cycle sort by price: off, cheapest first, priciest first",
-      onClick: () => {
-        sortDir = nextSortDir(sortDir);
-        sortBtn.textContent = sortLabel(sortDir);
-        renderFilteredList(list, forThisGame, groups, context);
-      },
-    });
-
-    return el("div", { class: "ph-saved-search-row" }, input, sortBtn);
+  /* The open build's own items hang from its bar. Ones grouped by hand stay
+     with their group. */
+  const hangs = (listing, build) => !listing.groupId && PH.builds.isSame(listing.solvedBuild, build);
+  /* `grouped` takes those kept in a Saved folder too, for the Builds tab, where
+     there is nowhere else to show them. */
+  async function hungItems(build, { grouped = false } = {}) {
+    const version = PH.location.current().version;
+    const { savedListings, folders } = await PH.store.readAll();
+    /* Those in one slot's sub-folder are choices for it. */
+    const { subs, filed } = buildContext(folders, null, null, build);
+    const slots = new Map(subs.filter((f) => f.piece?.slot).map((f) => [f.id, PH.subfolders.slotKey(f.piece)]));
+    return savedListings.filter((l) => (l.location?.version ?? "1") === version
+      && (grouped ? PH.builds.isSame(l.solvedBuild, build) : hangs(l, build)))
+      .map((l) => (slots.has(l.folderId) && filed(l) ? { ...l, alike: slots.get(l.folderId) } : l));
   }
 
-  /* Grouping runs on the *full* game-scoped list, not a pre-filtered one —
-     filtering happens after, at the entry level (entryMatchesFilter), so
-     a group's own name can match even when the search text isn't found
-     in any individual member's own fields, and a matching group always
-     shows every member intact rather than being fragmented down to just
-     the listing that happened to match. */
-  function renderFilteredList(list, forThisGame, groups, context) {
-    const needle = filterText.trim();
-    const allEntries = buildGroups(forThisGame, groups);
-    const entries = sortEntries(allEntries.filter((entry) => entryMatchesFilter(entry, needle)), sortDir);
+  const latestOf = (l) => l.priceHistory?.at(-1) ?? l.priceAtSave ?? null;
+  const worth = (l) => {
+    const price = latestOf(l);
+    return price ? PH.prices.chaosEquivalentOf(price.amount, price.currency) : null;
+  };
+
+  /* The last few totals of each build's saved items, for the same trend a
+     folder's Total Cost shows. */
+  const TOTALS_KEY = "ph.savedTotals";
+  const totals = () => {
+    try { return JSON.parse(localStorage.getItem(TOTALS_KEY)) ?? {}; } catch { return {}; }
+  };
+  const keepTotals = (all) => localStorage.setItem(TOTALS_KEY, JSON.stringify(all));
+  function totalHistory(build, items) {
+    const all = totals();
+    const history = all[PH.builds.key(build)] ?? [];
+    if (!PH.prices.currentRate()) return history;
+    const priced = items.filter((l) => worth(l) > 0);
+    /* Nothing priced is no total; one under a chaos is still one. */
+    if (!priced.length) return [];
+    const parts = Object.fromEntries(priced.map((l) => [l.id, [latestOf(l).amount, latestOf(l).currency, l.alike]]));
+    const amount = [...PH.store.countedParts(parts).values()]
+      .reduce((sum, [n, currency]) => sum + PH.prices.chaosEquivalentOf(n, currency), 0);
+    const next = PH.store.nextTotals(history,
+      priced.map((l) => ({ id: l.id, price: latestOf(l), first: (l.priceHistory?.length ?? 0) < 2, alike: l.alike })),
+      { amount, currency: "chaos", capturedAt: Date.now() });
+    if (PH.store.sameTotals(history, next)) return history;
+    keepTotals({ ...all, [PH.builds.key(build)]: next });
+    return next;
+  }
+  function resetTotal(build) {
+    const all = totals();
+    const history = all[PH.builds.key(build)];
+    if (history) keepTotals({ ...all, [PH.builds.key(build)]: history.slice(-1) });
+    PH.panel.refresh();
+  }
+
+  function forgetTotal(build) {
+    const { [PH.builds.key(build)]: gone, ...rest } = totals();
+    if (gone) keepTotals(rest);
+  }
+
+  async function clearPrices(build, items) {
+    for (const l of items) {
+      if (l.priceHistory?.length > 1) {
+        await PH.store.updateSavedListingSnapshot(l.id, { priceHistory: l.priceHistory.slice(-1) });
+      }
+    }
+    resetTotal(build); // the total's history goes too, and the panel is redrawn
+  }
+
+  /* A build's sub-folder, holding the saved items filed in it. */
+  function subBox(sub, parent, members, context, choices) {
+    const name = `saved:${sub.id}`;
+    const open = PH.bookmarks.isOpen(name);
+    const flip = () => {
+      PH.bookmarks.setExpanded(name, !open);
+      PH.panel.refresh();
+    };
+    /* Something to weigh them against: a worn piece, or each other. */
+    const weighable = sub.piece ? members.length > 0 : members.length > 1;
+    const tint = PH.icons.subTint(sub, parent);
+    const [linker, more, badge] = PH.subfolders.controls(sub, parent);
+    const box = el("div", { class: "ph-folder ph-sub" + tint.cls, style: tint.style, dataset: { sub: sub.id } },
+      el("div", { class: `ph-folder-head ${open ? "ph-open" : ""}`.trim(),
+        onclick: (e) => { if (!e.target.closest("button, .ph-menu-wrap, .ph-menu, .ph-folder-total")) flip(); } },
+        badge,
+        linker,
+        el("button", { type: "button", class: "ph-folder-toggle", "aria-expanded": String(open), onclick: flip },
+          el("span", { class: "ph-folder-title", text: sub.title, overflowTitle: sub.title })),
+        choices ? PH.bookmarks.cheapestBadge(choices, "2", "the saved items' total") : null,
+        members.length ? foldButton(members.map((m) => m.id), () => PH.bookmarks.setExpanded(name, true)) : null,
+        weighable ? button(`Compare (${members.length + (sub.piece ? 1 : 0)})`, {
+          class: "ph-saved-group-compare",
+          title: sub.piece ? `Compare with ${sub.piece.name}` : "Compare these items side by side",
+          onClick: async (event) => {
+            const pressed = event.currentTarget, label = pressed.textContent;
+            pressed.disabled = true;
+            pressed.textContent = "Opening…";
+            try { await compareSub(sub, parent, members, context); } finally {
+              pressed.disabled = false;
+              pressed.textContent = label;
+            }
+          },
+        }) : null,
+        more));
+    if (open) {
+      box.append(el("div", { class: "ph-folder-body" }, members.length
+        ? members.map((l) => listingRow(l, context))
+        : el("div", { class: "ph-folder-empty", text: "Drag a saved item here." })));
+    }
+    return box;
+  }
+
+  /* The worn piece, if one is linked, goes first. */
+  async function compareSub(sub, parent, members, context) {
+    const gear = sub.piece
+      ? PH.subfolders.worn(await PH.find.gear(parent.solvedBuild), sub.piece) : null;
+    if (sub.piece && !gear?.text) toast("Read your gear on the Builds tab to include the worn piece.", { error: true });
+    const equipped = gear?.text
+      ? [{ ...PH.find.wornListing(gear, PH.builds.key(parent.solvedBuild), await PH.find.affixesOf(gear)), id: "equipped", equipped: true }] : [];
+    if (equipped.length + members.length < 2) return;
+    openCompareModal({ title: sub.title }, [...equipped, ...members], context.folders);
+  }
+
+  function renderList(list, forThisGame, groups, context, order) {
+    const loose = forThisGame.filter((l) => !hangs(l, context.openBuild) && !context.filed(l));
+    const allEntries = buildGroups(loose, groups);
+    /* Folders dragged into an order keep it; the rest follow as they were saved. */
+    const rank = (entry) => (order.includes(entry.id) ? order.indexOf(entry.id) : order.length);
+    const entries = allEntries.sort((a, b) => rank(a) - rank(b) || a.sortIndex - b.sortIndex);
 
     list.replaceChildren();
     if (entries.length === 0) {
-      list.append(empty(needle ? "No saved listings match that search." : "No saved listings yet."));
+      list.append(empty(loose.length < forThisGame.length ? "Nothing else saved." : "No saved items yet."));
       return;
     }
 
-    for (const entry of entries) {
-      list.append(entry.kind === "group" ? groupRow(entry, context, needle) : listingRow(entry.listing, context));
+    for (const entry of entries) if (entry.kind === "group") list.append(groupRow(entry, context));
+    /* Folders are reordered by their titles, and dragged out to delete. */
+    makeSortable(list, {
+      handleSelector: ".ph-saved-group-head",
+      fixed: ".ph-saved-ungrouped",
+      onReorder: async (ids) => {
+        await PH.store.orderSavedFolders(ids.filter((id) => id !== "ungrouped"));
+        PH.panel.refresh();
+      },
+      onOut: (id) => deleteFolder(entries.find((entry) => entry.id === id)),
+    });
+    /* Items in no group have one of their own, after the rest. */
+    const singles = entries.filter((entry) => entry.kind !== "group").map((entry) => entry.listing);
+    if (singles.length) {
+      list.append(groupRow({ kind: "group", manual: false, loose: true, id: "ungrouped",
+        title: `Ungrouped (${singles.length})`, members: singles }, context));
     }
   }
 
@@ -2254,51 +1858,56 @@ PH.saved = (() => {
      groupListings just looks up whatever group *that* listing is already
      in — and stays one whether the group is open or collapsed, so you
      can drag another listing onto a collapsed group without opening it
-     first. `needle` (the active filter text, "" when there's none) only
-     changes which *members* actually render — matchesFilter/entryMatchesFilter
-     already decided this whole entry belongs in the list at all; this is
-     just "which of these still count as a hit" now that it's a group and
-     not a single listing. If the group only matched by its own name (no
-     individual member did), every member still shows, since none of them
-     is "the" match. */
-  function groupRow(entry, context, needle = "") {
-    const wrap = el("div", { class: "ph-saved-group" });
-    const isOpen = !collapsedGroups().has(entry.id);
-    const groupDir = groupSortDir(entry.id);
+     first. */
+  function editGroup(entry) {
+    /* An automatic group becomes a folder at its first change, not on opening. */
+    let made = null;
+    const make = () => (made ??= (async () => {
+      const group = await PH.store.createSavedGroup(entry.title);
+      for (const member of entry.members) await PH.store.setListingGroup(member.id, group.id);
+      await PH.store.renameInSavedOrder(entry.id, group.id);
+      return group.id;
+    })());
+    const write = entry.manual ? PH.store.styleSavedGroup
+      : async (changes) => PH.store.styleSavedGroup({ ...changes, id: await make() });
+    PH.bookmarks.editFolder({ ...entry.look, id: entry.id, title: entry.look?.title ?? entry.title,
+      version: PH.location.current().version }, undefined, write);
+  }
 
-    const rarity = highestRarity(entry.members);
+  /* The folder and what is in it, into the recycle bin. */
+  async function deleteFolder(entry) {
+    const ids = new Set(entry.members.map((m) => m.id));
+    const elsewhere = (await PH.store.getSavedListings()).some((l) => l.groupId === entry.id && !ids.has(l.id));
+    if (ids.size) await PH.store.deleteSavedListings([...ids], { folder: elsewhere ? null : entry.id });
+    else if (!elsewhere) await PH.store.deleteEmptyGroup(entry.id);
+    if (elsewhere) toast("The folder stays: it still holds items from the other game.");
+    PH.panel.refresh();
+  }
+
+  function groupRow(entry, context) {
+    const isOpen = !collapsedGroups().has(entry.id);
+    const kind = entry.loose ? " ph-saved-ungrouped" : entry.kept ? " ph-saved-group-kept" : "";
+    /* A Saved folder wears its own look, or the palette's as a bookmark folder
+       with none does. */
+    const look = entry.look ?? {};
+    const dress = PH.icons.folderTint(look.color, false, look.rows, look.font, look.second);
+    const wrap = el("div", { class: `ph-saved-group${kind}${dress.cls}`, style: dress.style, dataset: { id: entry.id } });
+    wrap.phSetOpen = (open, quiet) => {
+      if (open && !isOpen) { setGroupCollapsed(entry.id, false); return PH.panel.refresh(); }
+      wrap.classList.toggle("ph-saved-group-shut", !open);
+      const chevron = wrap.querySelector(":scope > .ph-saved-group-head .ph-saved-group-chevron");
+      if (chevron) chevron.textContent = open ? "▾" : "▸";
+      wrap.querySelector(":scope > .ph-saved-group-head .ph-saved-group-toggle")?.setAttribute("aria-expanded", String(open));
+      if (!quiet) setGroupCollapsed(entry.id, !open);
+    };
+    const rarity = !entry.loose && highestRarity(entry.members);
     if (rarity) wrap.classList.add(`ph-rarity-${rarity}`);
 
-    const visibleMembers = needle
-      ? (() => {
-          const hits = entry.members.filter((m) => matchesFilter(m, needle));
-          return hits.length ? hits : entry.members;
-        })()
-      : entry.members;
-
-    /* Delete group replaces the whole card with a confirm, same pattern
-       "Clear all" uses — a bulk delete of possibly several listings at
-       once deserves the same speed bump, unlike "Ungroup" (dissolves the
-       grouping only, keeps every listing) which needs none. */
-    if (editing?.kind === "delete-group" && editing.entryId === entry.id) {
-      wrap.append(confirmRow(
-        `Delete all ${entry.members.length} listing${entry.members.length === 1 ? "" : "s"} in this group? This can't be undone.`,
-        {
-          confirmLabel: "Delete group",
-          onConfirm: async () => {
-            await PH.store.deleteSavedListings(entry.members.map((m) => m.id));
-            setEditing(null);
-          },
-          onCancel: () => setEditing(null),
-        }
-      ));
-      return wrap;
-    }
-
     if (editing?.kind === "rename-group" && editing.entryId === entry.id) {
-      wrap.append(inlineForm({
-        value: entry.title,
-        placeholder: "Group name",
+      const { fresh } = editing;
+      const form = inlineForm({
+        value: fresh ? "" : entry.title,
+        placeholder: fresh ? "Folder name" : "Folder name",
         submitLabel: "Save",
         onSubmit: async (title) => {
           if (entry.manual) {
@@ -2306,11 +1915,19 @@ PH.saved = (() => {
           } else {
             const group = await PH.store.createSavedGroup(title);
             for (const member of entry.members) await PH.store.setListingGroup(member.id, group.id);
+            await PH.store.renameInSavedOrder(entry.id, group.id);
           }
-          setEditing(null);
+          if (!fresh) return setEditing(null);
+          /* A new folder is left open on its own. */
+          openOnly(entry.id);
+          editing = null;
+          await PH.panel.refresh();
+          PH.scrollDock.show(entry.id);
         },
         onCancel: () => setEditing(null),
-      }));
+      });
+      wrap.append(form);
+      if (fresh) PH.ui.askName(form, `folder-name-${entry.id}`);
     } else {
       /* Just the chevron + title now — the count used to live in here too,
          but it's now the Compare button below, and buttons can't nest
@@ -2320,51 +1937,56 @@ PH.saved = (() => {
         type: "button",
         class: "ph-saved-group-toggle",
         "aria-expanded": String(isOpen),
-        onclick: () => { setGroupCollapsed(entry.id, isOpen); PH.panel.refresh(); },
+        /* By what is on screen, as scrolling may have shut it. */
+        onclick: () => {
+          const open = !isOpen || wrap.classList.contains("ph-saved-group-shut");
+          setGroupCollapsed(entry.id, !open);
+          PH.scrollDock.mine(entry.id, open);
+          PH.panel.refresh();
+        },
       },
         el("span", { class: "ph-saved-group-chevron", text: isOpen ? "▾" : "▸" }),
-        /* title: entry.title — .ph-saved-group-title's own CSS
+        /* overflowTitle — .ph-saved-group-title's own CSS
            ellipsis-truncates a long one, so this is the only way to read
            the rest without renaming the group. */
-        el("span", { class: "ph-saved-group-title", text: entry.title, title: entry.title })
+        el("span", { class: "ph-saved-group-title", text: entry.title, overflowTitle: entry.title })
       );
 
       const compareBtn = button(
-        visibleMembers.length === entry.members.length
-          ? `Compare (${entry.members.length})`
-          : `Compare (${visibleMembers.length}/${entry.members.length})`,
+        `Compare (${entry.members.length})`,
         {
           class: "ph-saved-group-compare",
-          title: "Compare every listing in this group side by side",
-          onClick: () => openCompareModal(entry, visibleMembers, context.folders),
+          title: "Compare every item in this folder side by side",
+          onClick: () => openCompareModal(entry, entry.members, context.folders),
         }
       );
 
-      /* .ph-icon-btn (same compact style as the "···" menu trigger) rather
-         than the full "Price ▲" text button the list-level sort uses —
-         keeps the header compact now that Compare sits here too. */
-      const sortBtn = PH.ui.iconButton(groupDir === "asc" ? "▲" : groupDir === "desc" ? "▼" : "⇅", {
-        title:
-          groupDir === "asc" ? "Sorted cheapest first — click for priciest first"
-          : groupDir === "desc" ? "Sorted priciest first — click to turn off"
-          : "Sort this group by price",
-        onClick: () => { setGroupSortDir(entry.id, nextSortDir(groupDir)); PH.panel.refresh(); },
+      const ids = entry.members.map((m) => m.id);
+      const foldBtn = foldButton(ids, () => {
+        setGroupCollapsed(entry.id, false);
+        PH.scrollDock.mine(entry.id, true);
       });
+
+      /* Its picture, once it has one, opens the editor, as a bookmark folder's does. */
+      const badge = look.icon ? el("button", { type: "button", class: "ph-folder-icon", "aria-label": "Edit folder",
+        onclick: () => editGroup(entry) }, PH.icons.render(look.icon, { quiet: true })) : null;
 
       const head = el("div", {
         class: "ph-saved-group-head",
-        dataset: { listingId: entry.members[0].id },
+        /* Dropped on a group's title, an item joins it; the loose ones have none to join. */
+        dataset: entry.members.length && !entry.loose ? { listingId: entry.members[0].id } : {},
       },
+        badge,
         toggle,
         el("div", { class: "ph-saved-group-actions" },
-          compareBtn,
-          sortBtn,
-          menu([
-            { label: "Rename group", onClick: () => setEditing({ kind: "rename-group", entryId: entry.id }) },
-            entry.manual
-              ? { label: "Ungroup", onClick: async () => { await PH.store.ungroupListings(entry.id); PH.panel.refresh(); } }
-              : null,
-            { label: "Delete group", danger: true, onClick: () => setEditing({ kind: "delete-group", entryId: entry.id }) },
+          entry.members.length > 1 && !entry.loose ? compareBtn : null,
+          entry.members.length ? foldBtn : null,
+          entry.loose ? null : menu([
+            { label: "Rename folder", onClick: () => setEditing({ kind: "rename-group", entryId: entry.id }) },
+            { label: "Edit folder", onClick: () => editGroup(entry) },
+            { label: "Ungroup", disabled: !(entry.manual && entry.members.length),
+              onClick: async () => { await PH.store.ungroupListings(entry.id); PH.panel.refresh(); } },
+            { label: "Delete folder", danger: true, onClick: () => deleteFolder(entry) },
           ])
         )
       );
@@ -2372,11 +1994,9 @@ PH.saved = (() => {
     }
 
     if (isOpen) {
-      const orderedMembers = groupDir
-        ? [...visibleMembers].sort(priceComparator(groupDir, listingChaosPrice))
-        : visibleMembers;
       const members = el("div", { class: "ph-saved-group-members" });
-      for (const listing of orderedMembers) members.append(listingRow(listing, context));
+      for (const listing of entry.members) members.append(listingRow(listing, context));
+      if (!entry.members.length) members.append(el("div", { class: "ph-folder-empty", text: "Drag a saved item here." }));
       wrap.append(members);
     }
 
@@ -2409,8 +2029,12 @@ PH.saved = (() => {
      since the rolled value is baked into it) — null if this listing
      doesn't carry that stat at all, or carries it as a plain pre-mod-id
      string (see the schema note on savedListings.mods in store.js). */
-  function modValueFor(listing, statId) {
-    const mod = (listing.mods ?? []).find((m) => typeof m === "object" && m?.id === statId);
+  /* A modifier's line is matched by kind and wording, as the stars match it, so
+     pasted and worn items, which carry no stat ids, sort with the rest. */
+  const modSortKey = (mod) => `${mod.kind ?? ""}|${modKey(mod)}`;
+
+  function modValueFor(listing, sortKey) {
+    const mod = (listing.mods ?? []).find((m) => typeof m === "object" && modSortKey(m) === sortKey);
     return mod?.value ?? null;
   }
 
@@ -2434,7 +2058,7 @@ PH.saved = (() => {
     if (!mod.range || mod.value == null) return null;
     const { min, max } = mod.range;
     if (max === min) return null;
-    /* signedModValue (see buildStatFilters above) flips a "N% reduced X"
+    /* signedModValue (see above) flips a "N% reduced X"
        mod's parsed-positive value negative when that's the only way it
        lands inside its own range — the same correction this bar needs so
        a reduced-stat mod doesn't clamp to a flat 100% every time. */
@@ -2444,14 +2068,13 @@ PH.saved = (() => {
   }
 
   /* Hovering a mod's own (min-max) range shows the two-tone quality bar
-     this used to show inline (see modQuality) plus a plain "N% of range"
-     line — via PH.ui.hoverPopup rather than the earlier inline bar +
-     verbose native-tooltip sentence, per an explicit ask: the inline
-     display should just be the compact "(min-max)" text already appended
-     to the mod's own line, with the bar and percentage moved to hovering
+     (see modQuality) plus a plain "N% of range"
+     line, via PH.ui.hoverPopup: the inline
+     display is just the compact "(min-max)" text already appended
+     to the mod's own line, with the bar and percentage on hovering
      it instead of competing for space in every row all the time. Two
      separate lines in the popup (the bar, then the percentage text), not
-     one line combining both, matching that same ask. No-op if there's
+     one line combining both. No-op if there's
      nothing meaningful to show (no range, or min === max — see
      modQuality). */
   function wireModRangeHover(node, mod) {
@@ -2477,26 +2100,21 @@ PH.saved = (() => {
     PH.ui.hoverPopup(node, [el("div", { class: "ph-compare-mod-quality" }, bar, label)]);
   }
 
-  /* A mod's own text color by kind — shared by modLineNode and
-     compareModCell so the two never drift apart. Implicit (light grey)
-     and pseudo (darker grey, via isPseudoMod) per an explicit color
-     correction earlier; crafted gets its own distinct color too, per a
-     direct correction that lumping it in with pseudo was wrong — PoE's
-     own UI convention gives a bench-crafted mod a recognizably different
-     color from a plain rolled affix, not a match for GGG pixel-for-pixel
-     (not independently verified against a real screenshot the way
-     implicit/pseudo's colors were), but a real, well-known convention
-     rather than an arbitrary pick — worth adjusting once it's actually
-     seen live. Anything else (a plain explicit affix, or fractured/
-     enchant sitting wherever they're rendered) gets no override, the
-     default ink color. */
-  function modKindClass(mod) {
-    if (typeof mod !== "object") return "";
-    if (mod.kind === "implicit") return "ph-compare-mod-text-implicit";
-    if (mod.kind === "crafted") return "ph-compare-mod-text-crafted";
-    if (isPseudoMod(mod)) return "ph-compare-mod-text-pseudo";
-    return "";
+  /* Where a modifier came from: what was recorded as its source, else its kind. */
+  const sourceOf = (mod) => (typeof mod === "object" ? mod.origin ?? mod.kind : "");
+
+  /* A modifier's row, as Item Details draws one: fractured, desecrated and
+     crafted ones have their own colors. */
+  function modRowClass(mod) {
+    const source = sourceOf(mod);
+    return `ph-detail-row${/^(fractured|desecrated|crafted)$/.test(source) ? ` ph-detail-${source}` : ""}`;
   }
+
+  /* What the tier column says of a modifier without a tier of its own. */
+  const MARKS = { implicit: "I", skill: "I", crafted: "C", fractured: "F" };
+
+  /* A "total" summary line is said more quietly than a modifier. */
+  const pseudoInk = (mod) => (typeof mod === "object" && mod.kind !== "implicit" && isPseudoMod(mod) ? "ph-compare-mod-text-pseudo" : "");
 
   /* A mod's identity for the compare modal's shared/best-value highlight
      (modShareCounts/modBestValues/compareModCell) — the mod's own
@@ -2505,11 +2123,9 @@ PH.saved = (() => {
      "Adds 45 to 75 Physical Damage" vs "Adds 62 to 129 Physical Damage")
      key identically regardless of what actually rolled.
 
-     Deliberately NOT keyed by mod.id (an earlier version was) — a real
-     report showed two listings with what was visibly the exact same mod
-     (same wording, same roll range) failing to highlight as a matching
-     pair while a neighboring mod on those same listings matched
-     correctly, and there's no way in this environment to inspect GGG's
+     Deliberately NOT keyed by mod.id: two listings with what is visibly
+     the exact same mod (same wording, same roll range) can carry
+     different ids for it, and there's no way in this environment to inspect GGG's
      own id assignment closely enough to say why one mod's id lined up
      and another's didn't. Matching on the displayed text instead
      sidesteps whatever that inconsistency was rather than chasing it
@@ -2622,7 +2238,7 @@ PH.saved = (() => {
      counts toward this, even though only explicit mods ever actually get
      starred/bordered off it (see compareModCell's own isExplicit gate). */
   function modShareCounts(members) {
-    return entryShareCounts(members, (l) => l.mods ?? [], modKey, () => true);
+    return entryShareCounts(members, ownMods, modKey, () => true);
   }
 
   /* The highest rolled `value` seen for each distinct shared mod, across
@@ -2634,7 +2250,8 @@ PH.saved = (() => {
      magnitude from) has no real "highest" to single out, so it's left
      out of this map entirely. */
   function modBestValues(members) {
-    return entryBestValues(members, (l) => l.mods ?? [], modKey, (mod) => typeof mod === "object" && mod.value != null);
+    return entryBestValues(members, ownMods, modKey,
+      (mod) => typeof mod === "object" && mod.kind === "explicit" && mod.value != null);
   }
 
   /* How many of a listing's own explicit mods would earn compareModCell's
@@ -2648,7 +2265,7 @@ PH.saved = (() => {
   function modStarCounts(members, shareCounts, bestValues, uniformValues) {
     return entryStarCounts(
       members, shareCounts, bestValues, uniformValues,
-      (l) => l.mods ?? [], modKey,
+      ownMods, modKey,
       (mod) => typeof mod === "object" && mod.kind === "explicit" && mod.value != null
     );
   }
@@ -2662,8 +2279,8 @@ PH.saved = (() => {
      (in separate groups) since nothing here cares which of the two
      sources a stat came from, only whether it recurs across listings.
 
-     Item Level and the Requires line are excluded outright — per an
-     explicit ask, these should never be starred or sortable at all. They
+     Item Level and the Requires line are excluded outright, never starred
+     or sortable. They
      aren't a rolled stat worth "comparing" the way Physical Damage or
      Critical Strike Chance are: a higher Item Level doesn't make an item
      better (it only raises what *could* have rolled on it, already
@@ -2671,8 +2288,13 @@ PH.saved = (() => {
      prerequisite, not a stat to optimize for. Uses LEVEL_INFO_PROPERTIES,
      the same pattern splitBaseProperties uses to route these into their
      own levelInfo group, so the two can't drift out of sync. */
+  /* A property's figure. A worn or pasted item records none, and reads it from
+     the line, so that the same line weighs the same on every item. */
+  const propFigure = (prop) => prop.value ?? modRollValue(prop.text);
+
   function propEntries(listing) {
-    const all = [...(listing.properties ?? []), ...(listing.additionalStats ?? [])].map(asPropertyEntry);
+    const all = [...(listing.properties ?? []), ...(listing.additionalStats ?? [])].map(asPropertyEntry)
+      .map((prop) => ({ ...prop, value: propFigure(prop) }));
     return all.filter((prop) => !LEVEL_INFO_PROPERTIES.test(prop.text));
   }
 
@@ -2767,8 +2389,7 @@ PH.saved = (() => {
      on its own once one of the tied listings is also the cheapest (its
      total ends up one higher than the others'), with no separate
      tie-break rule needed for that case specifically. */
-  /* An unidentified listing is never eligible to WIN this border — per an
-     explicit ask, it has nothing real to compare (no explicit mods at
+  /* An unidentified listing is never eligible to WIN this border — it has nothing real to compare (no explicit mods at
      all, see identifiedMembers in openCompareModal), so even a "win" that
      only came from its price star (it happens to be cheapest, with every
      real mod-comparing listing sitting at zero) would be rewarding an
@@ -2797,7 +2418,7 @@ PH.saved = (() => {
 
   /* Whether every listing carrying a given EXPLICIT mod (see the kind
      filter below — implicits/enchants/crafted never take part in either
-     of compareModCell's two comparison treatments, per an explicit ask)
+     of compareModCell's two comparison treatments)
      has it at the exact same value, including "no value at all" (a flag/
      boolean affix) counting as a match only when every carrier likewise
      has none — feeds rule A there: a mod present with an identical value
@@ -2807,7 +2428,7 @@ PH.saved = (() => {
      so a listing that somehow carries the same mod twice can't register
      a false "differs" against itself. */
   function modUniformValues(members) {
-    return entryUniformValues(members, (l) => l.mods ?? [], modKey, (mod) => typeof mod === "object" && mod.kind === "explicit");
+    return entryUniformValues(members, ownMods, modKey, (mod) => typeof mod === "object" && mod.kind === "explicit");
   }
 
   /* mod.kind === "pseudo" is the real signal (see modLines) — the
@@ -2831,8 +2452,7 @@ PH.saved = (() => {
      very bottom (no tier code of their own — see parseModAffix) trail
      last here too, rather than competing for attention with the real
      tiered affixes above them, in their own group with their own divider
-     (see groupedModNodes) rather than lumped in with prefix/suffix as an
-     earlier version had it — per an explicit ask, pseudo needs to read as
+     (see groupedModNodes) rather than lumped in with prefix/suffix — pseudo reads as
      clearly its own thing, not just "whatever's left after prefix/
      suffix." Stable within each group (ties keep their original order)
      since there's nothing more meaningful to break a tie by once every
@@ -2840,7 +2460,7 @@ PH.saved = (() => {
   function orderModsForDisplay(mods) {
     function rank(mod) {
       if (typeof mod !== "object") return 3;
-      if (mod.kind === "implicit") return 0;
+      if (/^(implicit|skill)$/.test(mod.kind)) return 0;
       if (isPseudoMod(mod)) return 3;
       if (mod.affix?.type === "prefix") return 1;
       if (mod.affix?.type === "suffix") return 2;
@@ -2849,132 +2469,65 @@ PH.saved = (() => {
     return mods.map((mod, i) => ({ mod, i })).sort((a, b) => rank(a.mod) - rank(b.mod) || a.i - b.i).map((x) => x.mod);
   }
 
-  /* One mod line — tier code (if any) + text, colored the same way the
-     compare modal's own mod lines are (reuses its CSS classes rather than
-     a parallel set, so the two stay visually consistent) — pulled out on
-     its own since listingRow needs the same single-mod rendering the
-     compare modal builds inline in its per-column loop, without any of
-     that loop's click-to-sort/shared-highlight logic a lone listing has
-     no other listing to compare against for. */
-  /* The roll's own possible bounds, compact — "(55-64)" — as its own
-     trailing element rather than appended into the mod's own text, so
-     every mod line's range lands in the same right-aligned column (see
-     .ph-compare-mod-range) instead of trailing wherever that particular
-     line's own text happens to end. Always rendered, even as an empty
-     span for a mod with no range, so that column's width stays reserved
-     consistently down the whole list rather than only appearing on rows
-     that happen to have one. Collapses to a single "(25)" rather than
-     "(25-25)" when there's no real spread — the second number adds
-     nothing once it's identical to the first. Hovering it (when there's
-     a real range) shows the fuller quality-bar picture — see
-     wireModRangeHover. */
-  /* Gated on `value` (parsed from the mod's own text — see modLines), not
-     just `range` (GGG's own roll-range widget) — a flag/boolean affix like
-     "Your Elemental Damage can Shock" has no number anywhere in its own
-     text, but GGG's popup still renders a fixed "[1]" range indicator next
-     to it (evidently a UI artifact of always-on mods, not a real
-     magnitude), which showed up here as a meaningless "(1)" per an
-     explicit report. If the text itself has nothing to roll, there's
-     nothing worth displaying a range for. Collapses to a single "(25)"
-     rather than "(25-25)" when there's no real spread — the second number
-     adds nothing once it's identical to the first. */
+  /* A modifier's roll range, compact: "(55-64)", or one number where the two
+     agree. A line with no figure has nothing to roll, though the trade site
+     still gives a flag a range, so it shows none. */
   function modRangeText(mod) {
     const isObj = typeof mod === "object";
     const range = isObj && mod.value != null ? mod.range : null;
     return range ? (range.min === range.max ? `(${range.min})` : `(${range.min}-${range.max})`) : "";
   }
 
-  function modRangeNode(mod) {
+  /* `listing` and `again` let a unique's fixed numbers be filled in from PoEDB,
+     for a line the listing gave no range. */
+  function modRangeNode(mod, listing, again) {
     const isObj = typeof mod === "object";
     const range = isObj && mod.value != null ? mod.range : null;
     const quality = modQuality(mod);
     const qualityClass = quality === 0 ? " ph-compare-mod-range-min" : quality === 100 ? " ph-compare-mod-range-max" : "";
+    const listed = !range && isObj && mod.kind !== "enchant" && listing?.rarity === "unique"
+      ? PH.find.uniqueFigures(listing.name, listing.type, mod.text, mod.kind === "implicit", again).join(" ") : "";
     /* title: "" overrides the enclosing compareModCell's own "Click to
        sort..." native tooltip (browsers otherwise walk up to the nearest
        ancestor with a title attribute) — without it, hovering this badge
        to see wireModRangeHover's own popup showed GGG's native tooltip
-       stacked on top of it, blocking the bar/label per a real report. */
-    const span = el("span", { class: `ph-compare-mod-range${qualityClass}`, text: modRangeText(mod), title: "" });
+       stacked on top of it, over the bar and label. */
+    const span = el("span", { class: `ph-compare-mod-range${qualityClass}`, text: modRangeText(mod) || listed, title: "" });
     if (range) wireModRangeHover(span, mod);
     return span;
   }
 
-  /* An invisible twin of modRangeNode's own output, placed on the
-     opposite side of an implicit line's centered text (see modLineNode/
-     compareModCell) — the range badge's real width isn't knowable in
-     advance (a flag mod has none at all, others run "(25)" to "(90-100)"),
-     so mirroring its actual rendered content is what lets both flanks end
-     up the same width and the text land on the row's true center, rather
-     than centering the text+badge pair as one unit (which visibly pulled
-     the text left of center by roughly half the badge's own width once
-     seen live). visibility: hidden keeps its layout space without
-     painting it or letting it receive hover/clicks. */
-  function modRangeMirrorNode(mod) {
-    return el("span", { class: "ph-compare-mod-range ph-compare-mod-range-mirror", text: modRangeText(mod), "aria-hidden": "true" });
-  }
+  /* The trade site's code for a modifier's affix; where its tier isn't known,
+     its mark, else its side alone. */
+  const codeOf = (mod) => mod.affix.code || MARKS[sourceOf(mod)] || (mod.affix.type === "prefix" ? "P" : "S");
 
+  /* One modifier of a saved item that has no card: its range, its words and its
+     tier, laid out as Item Details lays a row. */
   function modLineNode(mod) {
     const isObj = typeof mod === "object";
-    const kindClass = modKindClass(mod);
-    const text = isObj ? mod.text : mod;
-    const textSpan = el("span", { class: `ph-compare-mod-text ${kindClass}`.trim(), text });
-    const isImplicit = isObj && mod.kind === "implicit";
-
-    /* Centered rather than left-aligned like every other mod line — per
-       an explicit ask, to set the implicit(s) further apart from the
-       tiered prefix/suffix block below (already visually separated by
-       the gold divider — see groupedModNodes — this centers the line
-       itself too, the same way a lone Corrupted/Unidentified line reads
-       as its own thing rather than part of the list). Only ever one or
-       two lines, never a long scannable column, so losing left-alignment
-       here doesn't cost anything the way it would for prefix/suffix.
-       modRangeMirrorNode balances the real range badge on the opposite
-       side — see the note above it for why the text needs that to
-       actually land on center. Implicits never carry mod.affix (they
-       aren't tiered prefix/suffix affixes), so this slot is otherwise
-       always empty for them anyway. */
-    return el("div", { class: `ph-item-mod-line ${isImplicit ? "ph-mod-implicit" : ""}`.trim() },
-      isImplicit
-        ? modRangeMirrorNode(mod)
-        : isObj && mod.affix
-          ? el("span", { class: `ph-compare-mod-code ph-compare-mod-code-${mod.affix.type}`, text: mod.affix.code })
-          : null,
-      textSpan,
-      modRangeNode(mod)
-    );
+    const tier = isObj && mod.affix ? codeOf(mod) : isObj ? MARKS[sourceOf(mod)] : "";
+    return el("div", { class: modRowClass(mod) },
+      el("span", { class: "ph-detail-side" }, modRangeNode(mod)),
+      el("span", { class: `ph-detail-text ${pseudoInk(mod)}`.trim(), text: isObj ? mod.text : mod }),
+      el("span", { class: "ph-detail-tier", text: tier ?? "" }));
   }
 
-  /* A listing's mods (see orderModsForDisplay for the order), split into
-     three visually separate sections, each its own group with a divider
-     between it and the next — implicits, then the real tiered affixes
-     (prefix/suffix), then pseudo "total" summary lines last. An earlier
-     version lumped pseudo in with prefix/suffix as "everything that isn't
-     implicit," on the theory its own dim color already set it apart
-     enough — per an explicit correction, pseudo needs a real divider of
-     its own too, not just a color difference, to read as clearly its own
-     category rather than part of the tiered-affix block. Membership is
-     decided by isPseudoMod directly here (not just orderModsForDisplay's
-     own rank), so a mod's group and its color (see modLineNode/
-     compareModCell, which use the same isPseudoMod) can never disagree
-     with each other. Only groups that actually have something in them
-     get rendered, each with a divider before it except the first — a
-     listing with no implicits and no pseudo lines just gets one plain
-     group, no dividers at all. `renderMod` builds one mod's own line —
-     modLineNode's plain version for a lone listing, or the compare
-     modal's own clickable/shared-highlighted version — so both places
-     get the same section structure without duplicating this grouping
-     logic. */
+  /* The modifiers by where they sit, set apart as Item Details sets them:
+     implicits, prefixes, suffixes, the rest, then totals. */
   function groupedModNodes(mods, renderMod) {
+    const sideOf = (mod) => {
+      if (typeof mod !== "object") return "other";
+      if (/^(implicit|skill)$/.test(mod.kind)) return "implicit";
+      if (isPseudoMod(mod)) return "pseudo";
+      return mod.affix?.type ?? "other";
+    };
     const ordered = orderModsForDisplay(mods);
-    const implicits = ordered.filter((m) => typeof m === "object" && m.kind === "implicit");
-    const pseudos = ordered.filter((m) => isPseudoMod(m) && !implicits.includes(m));
-    const explicit = ordered.filter((m) => !implicits.includes(m) && !pseudos.includes(m));
-
     const nodes = [];
-    for (const group of [implicits, explicit, pseudos]) {
+    for (const side of ["implicit", "prefix", "suffix", "other", "pseudo"]) {
+      const group = ordered.filter((mod) => sideOf(mod) === side);
       if (!group.length) continue;
-      if (nodes.length) nodes.push(el("hr", { class: "ph-item-divider" }));
-      nodes.push(el("div", { class: "ph-item-mod-group" }, group.map(renderMod)));
+      if (nodes.length) nodes.push(el("div", { class: "ph-card-rule" }));
+      nodes.push(el("div", { class: "ph-detail-group" }, group.map(renderMod)));
     }
     return nodes;
   }
@@ -3023,6 +2576,7 @@ PH.saved = (() => {
      kinds actually earned a listing its win. */
   function openCompareModal(entry, members, folders) {
     closeCompareModal();
+    const context = buildContext(folders, PH.location.current(), {}, null);
 
     const backdrop = el("div", { class: "ph-compare-backdrop" });
     backdrop.addEventListener("click", (e) => { if (e.target === backdrop) closeCompareModal(); });
@@ -3037,16 +2591,16 @@ PH.saved = (() => {
     let starCounts, cheapestIds, columnBorderFor;
     /* An unidentified listing has no explicit mods to compare at all
        (only whatever implicit(s) are genuinely visible unidentified), so
-       counting it toward "how many listings share this mod/property" or
+       counting it toward "how many items share this mod/property" or
        "is this identical across every compared item" would make an
        otherwise-universal match look partial just because one column
-       structurally can't carry it — the exact bug a real screenshot
-       showed (a mod every IDENTIFIED listing shared losing its dim/star
-       treatment solely because one column was unidentified). Excluded
+       structurally can't carry it (a mod every IDENTIFIED listing shares
+       losing its dim/star treatment solely because one column is
+       unidentified). Excluded
        from every share/best/uniform/star computation; still rendered as
        its own column via the full `members` list elsewhere, and still
        eligible for the cheapest-price star (cheapestIds,
-       compareColumnBorder) — per an explicit ask, the one thing an
+       compareColumnBorder) — the one thing an
        unidentified listing can still earn. Hoisted alongside the other
        derived state (not local to recomputeDerived) since compareModCell/
        comparePropertyCell also need its own length — a mod/property
@@ -3072,8 +2626,7 @@ PH.saved = (() => {
       /* A listing's total star count for the whole-column border feeds
          off both mods and properties — a property that's the highest of
          several differing ones (see comparePropertyCell) counts toward
-         the same tally a mod's own star does, per an explicit ask,
-         rather than being tracked as some separate, parallel signal.
+         the same tally a mod's own star does, rather than being tracked as some separate, parallel signal.
          Built from the full `members` list (not identifiedMembers) so an
          unidentified listing still gets a real (zero) entry rather than
          an undefined one — it just can never have earned any stars to
@@ -3102,28 +2655,22 @@ PH.saved = (() => {
 
     function applySort(kind, id, { defaultDir = "desc" } = {}) {
       /* First click on a new column sorts descending — highest roll
-         first, per an explicit ask, rather than ascending — a click
-         toggles from there same as before. defaultDir lets a caller
+         first — and a click toggles from there. defaultDir lets a caller
          invert that for a property where lower is actually better (see
          comparePropertyCell's own isSpecial gate) rather than hardcoding
          "highest first" as universally correct. */
       sort = sort?.kind === kind && sort.id === id
         ? { kind, id, dir: sort.dir === "asc" ? "desc" : "asc" }
         : { kind, id, dir: defaultDir };
-      order = [...members].sort(priceComparator(sort.dir, sortValueFor));
+      /* The worn piece stays first, whatever the sort. */
+      order = [...members.filter((m) => m.equipped),
+        ...members.filter((m) => !m.equipped).sort(priceComparator(sort.dir, sortValueFor))];
       renderTable();
     }
 
-    /* Removes a listing from Saved entirely (not just from this compare
-       view) — per an explicit ask for a per-card remove button, the same
-       destructive-immediately behavior the Saved tab's own trash icon
-       already has (no confirm, matching that established precedent).
-       PH.panel.refresh() updates the Saved tab underneath; this modal is
-       its own overlay appended straight to document.body (see the bottom
-       of this function), so refreshing the panel doesn't touch it — the
-       table here is re-rendered separately, from the shrunken `members`.
-       Comparing fewer than 2 items isn't meaningful, so the whole modal
-       closes instead once removal would leave just one. */
+    /* Removes a listing from Saved entirely, not just from this comparison; the
+       item can be restored from the recycle bin. This popup sits outside the panel, so its
+       table is redrawn here, and it closes once fewer than two items are left. */
     async function removeFromCompare(listing) {
       await PH.store.deleteSavedListing(listing.id);
       PH.panel.refresh();
@@ -3144,12 +2691,10 @@ PH.saved = (() => {
        footer cell (row 3, just the Find Item button) as flat siblings,
        not a wrapper div around all three. Grid sizes each *row* to its
        tallest cell regardless of the others' content, which is what
-       actually fixes a real, screenshotted problem — the property block
-       ending at a different height in every column meant the mods below
-       it started at visibly different depths, misaligned in a way that
-       had nothing to do with the earlier "—" placeholder-row problem
-       this whole per-column layout was originally built to fix (see the
-       note above .ph-compare-table). Grid solves both at once: row 1
+       keeps the columns aligned: property blocks ending at different
+       heights would start the mods below them at visibly different
+       depths, a problem apart from the "—" placeholder rows this
+       per-column layout avoids (see the note above .ph-compare-table). Grid solves both at once: row 1
        (headers) stretches every column's header to the same height, so
        the boundary into row 2 lines up; row 2 (mods) is sized to
        whichever column has the most mods, but a shorter column just gets
@@ -3174,36 +2719,42 @@ PH.saved = (() => {
         const borderTier = columnBorderFor(listing);
         const borderClass = borderTier ? `ph-compare-col-${borderTier}` : "";
 
+        /* The item, as its card is drawn on the Builds tab: name in its
+           rarity's color, picture, class and properties. The mods stay in
+           their own row, so they line up across columns. */
+        const names = [...new Set([listing.name, listing.type].filter(Boolean))];
+        const card = el("div", { class: "ph-card ph-compare-card",
+          style: `--ink: var(--ph-rarity-${listing.rarity || "normal"})` },
+          el("div", { class: "ph-card-head" },
+            ...(names.length ? names : [listing.title || "Untitled item"]).map((text) => el("div", { text }))),
+          itemClassText(listing) ? el("div", { class: "ph-card-line ph-item-class-line", text: itemClassText(listing) }) : null,
+          ...itemPropertyBlocks(listing, (prop) => comparePropertyCell(prop, listing)));
+        const sockets = socketRow(listing, context);
+
         const header = el("div", { class: `ph-compare-col-header ${borderClass}`.trim() },
+          listing.equipped ? el("div", { class: "ph-compare-equipped", text: "Equipped" }) : null,
           /* Removes this listing from Saved entirely, not just from this
              compare view — see removeFromCompare above. Positioned over
              the header's own top-right corner rather than taking a row
              of its own, the same way the modal's own close button sits
              in its header. */
-          PH.ui.iconButton("×", {
+          listing.equipped ? null : PH.ui.iconButton("✕", {
             class: "ph-compare-remove-btn",
-            title: "Remove this listing from Saved",
+            title: "Delete this item from Saved",
             onClick: () => removeFromCompare(listing),
           }),
-          listing.icon ? el("img", { class: "ph-compare-icon", src: listing.icon, alt: "" }) : null,
-          el("div", {
-            class: `ph-compare-title ${listing.rarity ? `ph-rarity-${listing.rarity}` : ""}`.trim(),
-            text: listing.title || "Untitled item",
-          }),
-          /* The weapon class line ("Two Handed Axe", ...) — see
-             itemClassText — right under the name, same as a lone
-             listing's own card. */
-          itemClassText(listing) ? el("div", { class: "ph-item-class-line", text: itemClassText(listing) }) : null,
+          card,
+          sockets ?? "",
           priceText
             ? el("div", { class: "ph-compare-price" },
-                listing.priceIcon ? el("img", { class: "ph-saved-price-icon", src: listing.priceIcon, alt: "" }) : null,
+                /* The picture is of the currency it was saved at. */
+                listing.priceIcon && (!latest || !listing.priceAtSave || latest.currency === listing.priceAtSave.currency) ? el("img", { class: "ph-saved-price-icon", src: listing.priceIcon, alt: "" }) : null,
                 el("span", { text: priceText }),
                 /* The cheapest of the compared listings — see
                    cheapestListingIds. Ties (an exact same chaos-
                    equivalent price) all get it, same as a tied mod
                    value all getting compareModCell's own star — UNLESS
-                   the tie spans every listing being compared, per an
-                   explicit ask: a star every single column earns is no
+                   the tie spans every listing being compared: a star every single column earns is no
                    longer a "cheapest" signal, just noise (the same
                    reasoning Rule A already applies to a mod shared,
                    identical, by everyone — see isUniformMatch). Still
@@ -3217,29 +2768,26 @@ PH.saved = (() => {
                   : null
               )
             : null,
-          listing.unidentified ? el("span", { class: "ph-saved-unidentified", text: "Unidentified" }) : null,
-          listing.corrupted ? el("div", { class: "ph-saved-corrupted", text: "Corrupted" }) : null,
-          ...itemPropertyBlocks(listing, (prop) => comparePropertyCell(prop, listing))
+          listing.unidentified ? el("span", { class: "ph-saved-unidentified", text: "Unidentified" }) : null
         );
+        /* Art and sockets sit on the card as they do everywhere else. */
+        addArt(card, listing);
+        seatSockets(card, sockets);
 
         /* Same implicit/divider/rest grouping a lone listing's own card
            gets (see groupedModNodes/itemModsBlock) — an earlier version of
            this rendered its mod list as one flat, undivided run, which is
            what left a column reading as an undifferentiated block of text
            with nothing marking where implicit ends and explicit begins. */
-        const modsBlock = el("div", { class: `ph-item-mods ph-compare-mods-cell ${borderClass}`.trim() }, groupedModNodes(excludeEnchantMods(listing.mods), compareModCell));
+        const modsBlock = el("div", { class: `ph-item-mods ph-compare-mods-cell ${borderClass}`.trim() },
+          groupedModNodes(excludeEnchantMods(ownMods(listing)), (mod) => compareModCell(mod, listing)),
+          listing.corrupted ? el("div", { class: "ph-card-line ph-detail-state", text: "Corrupted" }) : null);
 
-        /* Same "Search this exact item"/Bookmark actions a saved listing's
-           own toolbar has (see rebuildSearch/bookmarkButton), just
-           reachable from inside the compare modal too, one per column,
-           rather than having to close the modal to find them on the
-           listing itself. */
+        /* The listing's own Bookmark and Craft actions, so neither needs the
+           modal closed. */
         const footer = el("div", { class: `ph-compare-col-footer ${borderClass}`.trim() },
-          button("Find Item", {
-            title: "Search the trade site directly for this item's name and rolled mods\nGGG rate-limits this strictly, so repeated clicks in quick succession will get refused or blocked",
-            onClick: () => rebuildSearch(listing),
-          }),
-          bookmarkButton(listing, folders)
+          listing.equipped ? "" : bookmarkButton(listing) ?? "",
+          PH.craft.button(listing, "ph-icon-btn") ?? ""
         );
 
         table.append(header, modsBlock, footer);
@@ -3250,7 +2798,7 @@ PH.saved = (() => {
        text + roll-quality bar like modLineNode's plain version, plus the
        click-to-sort behavior and two, mutually exclusive comparison
        treatments a lone listing's own card has no other listing to need
-       those for. Both are EXPLICIT-mod-only, per an explicit ask —
+       those for. Both are EXPLICIT-mod-only —
        implicits, enchants, and crafted mods never take part in either,
        regardless of whether they match or vary:
 
@@ -3267,14 +2815,13 @@ PH.saved = (() => {
 
        Reads sort/order from openCompareModal's own enclosing scope, same
        as renderTable itself does. */
-    function compareModCell(mod) {
+    function compareModCell(mod, listing) {
       const isObj = typeof mod === "object";
-      const id = isObj ? mod.id : null;
+      const id = isObj ? modSortKey(mod) : null;
       /* Not sortable when there's nothing to actually sort by — a mod
          whose rolled range is fixed (min === max, e.g. "Gain 700% of
-         Weapon Physical Damage..." always rolling exactly 700, the same
-         "nothing to compare" case modRollQuality already treats as
-         meaningless) has a `value` but no real spread, so clicking it
+         Weapon Physical Damage..." always rolling exactly 700) has a
+         `value` but no real spread, so clicking it
          would just reorder columns by a number that's identical on every
          copy of that mod anyway. Requires `mod.range` to exist at all
          too — a dual-range mod ("Adds 45 to 75 Physical Damage") has a
@@ -3300,17 +2847,11 @@ PH.saved = (() => {
          including an unidentified one that structurally can't. */
       const isUniformMatch = isExplicit && count === identifiedMembers.length && uniformValues.get(key) === true;
       const isTopValue = isExplicit && !isUniformMatch && count >= 2 && hasValue && mod.value === bestValues.get(key);
-      const kindClass = modKindClass(mod);
-      const isImplicit = isObj && mod.kind === "implicit";
-
-      const textSpan = el("span", { class: `ph-compare-mod-text ${kindClass}`.trim(), text: modText });
 
       return el("div", {
         class: [
           "ph-compare-cell",
-          /* Same centering as modLineNode's own implicit line, for the
-             same reason — see the note there. */
-          isImplicit ? "ph-mod-implicit" : "",
+          modRowClass(mod),
           clickable ? "ph-compare-mod-clickable" : "",
           isActive ? "ph-compare-mod-active" : "",
           /* Rule B (highest of several differing values) gets both a
@@ -3331,32 +2872,15 @@ PH.saved = (() => {
           : null,
         onclick: clickable ? () => applySort("mod", id) : null,
       },
-        /* GGG's own compact code (e.g. "P1", "S4", or a compound
-           "P2 + P1" — see parseModAffix) in place of the earlier
-           separate "PREFIX"/"SUFFIX"/"TIER N" tags — same information,
-           one short label instead of three, colored by affix type so
-           prefix vs suffix still reads at a glance down the column.
-           An implicit never carries mod.affix (not a tiered prefix/
-           suffix), so this slot is free for modRangeMirrorNode instead —
-           see the note above it for why the text needs that to actually
-           land on center rather than the text+badge pair together. */
-        isImplicit
-          ? modRangeMirrorNode(mod)
-          : isObj && mod.affix
-            ? el("span", { class: `ph-compare-mod-code ph-compare-mod-code-${mod.affix.type}`, text: mod.affix.code })
-            : null,
-        textSpan,
-        /* Rule B's own star, right before the range badge rather than
-           inside the (fixed-width, right-aligned) range column itself —
-           a star sized to fit that column would read cramped next to a
-           number it's not actually part of. */
-        /* Gold + drop-shadow instead of the usual plain green when this
-           same mod is ALSO a max roll (see modRangeNode/modQuality) — per
-           an explicit ask, a top-value star that happens to be maxed out
-           on its own range deserves a stronger, distinct treatment from
-           an ordinary "highest of what's here" star. */
-        isTopValue ? el("span", { class: `ph-compare-mod-star${modQuality(mod) === 100 ? " ph-compare-mod-star-max" : ""}`, title: "Highest roll among compared items", text: "★" }) : null,
-        modRangeNode(mod)
+        el("span", { class: "ph-detail-side" }, modRangeNode(mod, listing, renderTable)),
+        el("span", { class: `ph-detail-text ph-compare-mod-text ${pseudoInk(mod)}`.trim(), text: modText }),
+        /* The trade site's own code ("P1", "S4", or a pair — see
+           parseModAffix), colored by which side it is, after the star of the
+           highest roll; gold where that roll is also the most it can be. */
+        el("span", { class: "ph-detail-tier" },
+          isTopValue ? el("span", { class: `ph-compare-mod-star${modQuality(mod) === 100 ? " ph-compare-mod-star-max" : ""}`, title: "Highest roll among compared items", text: "★" }) : null,
+          isObj && mod.affix ? el("span", { class: `ph-compare-mod-code ph-compare-mod-code-${mod.affix.type}`, text: codeOf(mod) })
+            : isObj ? MARKS[sourceOf(mod)] ?? null : null)
       );
     }
 
@@ -3384,7 +2908,7 @@ PH.saved = (() => {
       const hasVariability = shareCount >= 2 && !isUniform;
       /* Intangibility is a negative stat — a *higher* roll is worse, not
          better — so "highest value gets a star" (isTopValue below) would
-         be actively wrong for it, per an explicit ask. Left clickable and
+         be actively wrong for it. Left clickable and
          sortable like any other property (there's real value in sorting
          by it), just never starred/glowed and never counted toward the
          column border total (see propStarCounts), and defaulting to an
@@ -3398,10 +2922,9 @@ PH.saved = (() => {
          function and could coincidentally match that best value on its
          own merits (e.g. its Physical Damage happening to equal the
          identified listings' best) — this stops it from earning a star
-         it was never a real candidate for, per an explicit ask that an
-         unidentified listing can only ever earn the cheapest-price star,
-         nothing else. */
-      const isTopValue = !isSpecial && !listing.unidentified && hasVariability && prop.value === propBests.get(key);
+         it was never a real candidate for: an unidentified listing can only
+         ever earn the cheapest-price star. */
+      const isTopValue = !isSpecial && !listing.unidentified && hasVariability && propFigure(prop) === propBests.get(key);
       const isActive = sort?.kind === "prop" && sort.id === prop.id;
       const arrow = isActive ? (sort.dir === "asc" ? " ▲" : " ▼") : "";
 
@@ -3431,7 +2954,7 @@ PH.saved = (() => {
     const modal = el("div", { class: "ph-compare-modal" },
       el("div", { class: "ph-compare-head" },
         el("span", { class: "ph-compare-heading", text: `Compare — ${entry.title}` }),
-        PH.ui.iconButton("×", { title: "Close", onClick: () => closeCompareModal() })
+        PH.ui.iconButton("✕", { title: "Close", onClick: () => closeCompareModal() })
       ),
       table
     );
@@ -3440,24 +2963,41 @@ PH.saved = (() => {
     document.body.append(backdrop);
     openCompareBackdrop = backdrop;
     document.addEventListener("keydown", onCompareModalKeydown);
+
+    /* PoEDB's side, tier and range for items whose text doesn't say them arrive
+       after the table. Matched by id, so a column removed meanwhile stays gone. */
+    Promise.all(members.map((m) => PH.find.withAffixes(m))).then((filled) => {
+      if (openCompareBackdrop !== backdrop || filled.every((m) => members.includes(m))) return;
+      const byId = new Map(filled.map((m) => [m.id, m]));
+      members = members.map((m) => byId.get(m.id) ?? m);
+      order = order.map((m) => byId.get(m.id) ?? m);
+      recomputeDerived();
+      renderTable();
+    });
   }
 
   function clearToolbar(forThisGame) {
     const selectedCount = forThisGame.filter((l) => selected.has(l.id)).length;
 
     return el("div", { class: "ph-toolbar-row" },
-      button("Clear all", {
+      button("Delete all", {
         class: "ph-btn ph-btn-danger",
-        onClick: () => setEditing({ kind: "clear-all" }),
-      }),
-      button(selectedCount ? `Clear selected (${selectedCount})` : "Clear selected", {
-        class: `ph-btn ph-btn-danger ${selectedCount ? "" : "ph-btn-disabled"}`.trim(),
         onClick: async () => {
-          if (!selectedCount) { toast("Check a few listings first.", { error: true }); return; }
-          const ids = forThisGame.filter((l) => selected.has(l.id)).map((l) => l.id);
+          const ids = forThisGame.map((l) => l.id);
           await PH.store.deleteSavedListings(ids);
           ids.forEach((id) => selected.delete(id));
           PH.panel.refresh();
+        },
+      }),
+      button(selectedCount ? `Delete selected (${selectedCount})` : "Delete selected", {
+        class: `ph-btn ph-btn-danger ${selectedCount ? "" : "ph-btn-disabled"}`.trim(),
+        onClick: (e) => {
+          if (!selectedCount) { toast("Select a few items first.", { error: true, over: true }); return; }
+          const ids = forThisGame.filter((l) => selected.has(l.id)).map((l) => l.id);
+          PH.store.deleteSavedListings(ids).then(() => {
+            ids.forEach((id) => selected.delete(id));
+            PH.panel.refresh();
+          });
         },
       })
     );
@@ -3474,140 +3014,316 @@ PH.saved = (() => {
      {version, type, slug}, so it survives a league reset; a saved
      listing keeps a league because it's a record of a specific past
      moment, not a reusable search), so this is genuinely creating a
-     Bookmarks trade, not a second copy of the saved listing. Returns
-     null (no button) for a listing with nothing to file
+     Bookmarks trade, not a second copy of the saved listing. The button
+     is grayed for a listing with nothing to file
      — saved before location existed, or from a game version whose
      folders aren't offered here since none would match anyway.
-
-     `folders` is fetched once by the caller (render/openCompareModal),
-     not re-fetched per button, since opening this menu shouldn't need
-     its own storage round-trip every time. */
-  function bookmarkButton(listing, folders, { iconOnly = false } = {}) {
-    if (!listing.location?.type || !listing.location?.slug) return null;
-
-    const version = listing.location.version ?? "1";
-    const matching = (folders ?? []).filter((f) => (f.version ?? "1") === version && !f.archivedAt);
-
-    /* Icon-only (listingRow's own toolbar, condensed to a single row of
-       icon buttons per an explicit ask) vs. plain text (the compare
-       modal's footer, matching Find Item's own plain-text style right
-       next to it — no icon there, per a direct correction). */
-    const trigger = iconOnly
-      ? PH.ui.iconButton(PH.ui.icon("bookmark"), { title: "File this listing's search into a Bookmarks folder" })
-      : button("Bookmark", { title: "File this listing's search into a Bookmarks folder" });
-
-    return PH.ui.menu(
-      matching.length
-        ? matching.map((folder) => ({
-            label: folder.title,
-            onClick: async () => {
-              const saved = await PH.store.saveTrade(folder.id, {
-                title: listing.title || "Untitled item",
-                location: listing.location,
-              });
-              toast(saved ? `Bookmarked to ${folder.title}` : "That folder no longer exists.", { error: !saved });
-            },
-          }))
-        : [{ label: "No folders yet — create one in Bookmarks first", onClick: () => {} }],
-      { trigger }
-    );
+ */
+  function bookmarkButton(listing, { iconOnly = false, label = "Bookmark" } = {}) {
+    /* With no saved search there is nothing to file, so it is grayed. */
+    const none = !listing.location?.type || !listing.location?.slug;
+    const title = none ? "No saved search to bookmark" : "File this item's search into a Bookmarks folder";
+    const open = () => PH.subfolders.bookmark(listing);
+    const made = iconOnly
+      ? PH.ui.iconButton(PH.ui.icon("bookmark"), { title, onClick: open })
+      : button(label, { title, onClick: open });
+    made.disabled = none;
+    return made;
   }
 
-  function listingRow(listing, context) {
-    const league = listing.league ?? PH.location.resolveLeague(listing.location ?? {}, context);
+  /* The one way a saved item reaches Solved Exile. */
+  function solvedButton(listing) {
+    const build = listing.solvedBuild;
+    const there = Boolean(build) && (listing.stashedIn ?? []).includes(PH.builds.key(build));
+    const mark = el("img", { class: "ph-site-icon", alt: "",
+      src: PH.browserAPI.runtime.getURL("src/assets/icons/sites/solved-exile.png") });
+    const made = PH.ui.iconButton(mark, {
+      title: !listing.itemText ? "Save this item again from its search to send it to Solved Exile"
+        : there ? `Already in ${build.name}'s Solved Exile stash`
+          : build ? `Save to ${build.name}'s stash in Solved Exile` : "Save to Solved Exile",
+      onClick: () => PH.builds.sendToSolved(listing.id),
+    });
+    made.disabled = !listing.itemText || there;
+    return made;
+  }
+
+  /* Lit while the listing is on the open build; a second click takes it off. */
+  function openBuildButton(listing, build) {
+    const on = PH.builds.isSame(listing.solvedBuild, build);
+    return PH.ui.iconButton(PH.ui.icon("bust"), {
+      class: on ? "ph-on-open" : "",
+      title: !build ? "Add to the open build (none open yet)"
+        : on ? `On ${build.name}. Click to remove.` : `Add to ${build.name}`,
+      onClick: (e) => {
+        if (!build) return PH.ui.toast("Open a build on the Builds tab first.", { error: true });
+        if (on) return PH.builds.remove(e, { kind: "listing", id: listing.id }, build, listing.title || "Untitled item");
+        return PH.builds.assign({ kind: "listing", id: listing.id }, build);
+      },
+    });
+  }
+
+  /* Rune effects, which sit with the sockets rather than among the rolls. */
+  const isRune = (mod) => typeof mod === "object" && (mod.kind === "augment" || Boolean(mod.id?.startsWith("rune.")));
+  const ownMods = (listing) => (listing.mods ?? []).filter((mod) => !isRune(mod));
+
+  /* What the socketed runes and cores grant, listed with the item. */
+  function runeLines(listing) {
+    const runes = (listing.mods ?? []).filter(isRune);
+    return runes.length
+      ? el("div", { class: "ph-saved-runes" }, runes.map((mod) => el("div", { class: "ph-saved-rune", text: mod.text })))
+      : null;
+  }
+
+  /* An icon for each socket the item's text reports, under the item. A filled
+     one opens its socketable's effect and price. With a `label` they are a
+     section of their own, laid out as a row of the gear sheet. */
+  function socketRow(listing, context, label) {
+    const written = listing.itemText?.match(/^Sockets:[ \t]*(.+?)[ \t]*$/m)?.[1];
+    /* A build code's item names what is in each socket. */
+    const runes = [...(listing.itemText?.matchAll(/^Rune:[ \t]*(.*\S)/gm) ?? [])].map((found) => found[1]);
+    const count = written ? written.split(/\s+/).length : runes.length;
+    if (!count) return null;
+    const cls = listing.itemText.match(/^Item Class: (.+)$/m)?.[1].trim() ?? "";
+    const lines = (listing.mods ?? []).filter(isRune).map((mod) => mod.text);
+    const icons = el("div", { class: "ph-saved-socket-icons" });
+    const box = label
+      ? el("div", { class: "ph-saved-socketed ph-staged-sockets" },
+        el("div", { class: "ph-slot-group" }, el("span", { class: "ph-build-hint", text: label }), icons))
+      : el("div", { class: "ph-saved-socketed" }, icons);
+    let open = null;
+
+    const close = () => {
+      box.querySelector(".ph-socket-card")?.remove();
+      for (const icon of icons.children) {
+        icon.setAttribute("aria-pressed", "false");
+        delete icon.dataset.quiet;
+      }
+      open = null;
+    };
+    /* The item shuts its card along with itself. */
+    box.phClose = close;
+    const draw = (sockets, priced) => icons.replaceChildren(...sockets.map((socket, at) => {
+      if (!socket) {
+        return el("span", { class: `ph-saved-socket${lines.length ? "" : " ph-socket-empty"}`, title: lines.length ? "Socketable not recognised" : "Empty socket" });
+      }
+      const art = socket.icon ?? priced.get(socket.name.toLowerCase());
+      const icon = el("button", {
+        type: "button", class: "ph-saved-socket", title: socket.name, "aria-label": socket.name, "aria-pressed": "false",
+        onclick: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const again = open === at;
+          close();
+          if (again) return;
+          open = at;
+          icon.setAttribute("aria-pressed", "true");
+          /* The card names itself; a tooltip over it would hide that. */
+          for (const other of icons.children) other.dataset.quiet = "";
+          PH.ui.closeHoverPopup();
+          box.append(PH.find.socketCard({ ...socket, art }, context, close));
+          box.lastChild.scrollIntoView({ block: "nearest" });
+        },
+      }, art ? el("img", { src: art, alt: "", onerror: (e) => e.target.remove() }) : null);
+      icon.dataset.family = PH.icons.socketFamily(socket.name);
+      return icon;
+    }));
+    draw(Array(count).fill(null), new Map());
+
+    if (lines.length || runes.length) {
+      const ask = (message) => PH.browserAPI.runtime.sendMessage(message).catch(() => null);
+      (async () => {
+        let list = await ask({ type: "GET_AUGMENTS" });
+        const read = () => (runes.length ? PH.find.namedSockets(runes, count, list?.items ?? [])
+          : PH.find.socketed(lines, count, cls, list?.items ?? []));
+        let sockets = read();
+        if (!sockets.some(Boolean)) {
+          list = await ask({ type: "GET_AUGMENTS", unmatched: true });
+          sockets = read();
+        }
+        /* Icons come from whatever prices are already kept, however old. Prices
+           are only fetched for a card that is opened, or once for an icon never
+           seen. */
+        const art = (data) => new Map((data?.items ?? [])
+          .map((item) => [item.name.toLowerCase(), item.icon?.includes("assets.poe.ninja") ? null : item.icon]));
+        let icons = art((await PH.browserAPI.storage.local.get("exchangePrices")).exchangePrices);
+        if (sockets.some((socket) => socket && !socket.icon && !icons.get(socket.name.toLowerCase()))) {
+          icons = art((await ask({ type: "GET_SOCKETABLE_PRICES" }))?.data);
+        }
+        draw(sockets, icons);
+      })();
+    }
+    return box;
+  }
+
+  /* A pasted item is read again from its text, so it shows everything a
+     current paste would. */
+  function asShown(listing) {
+    if (!listing.sourceId?.startsWith("paste:") || !listing.itemText) return listing;
+    const read = PH.find.pastedListing(listing.itemText);
+    return read ? { ...listing, title: read.title, properties: read.properties, mods: read.mods } : listing;
+  }
+
+  /* The item's picture at the top of its card: the trade listing's own, or for
+     a pasted item one found by its unique name or base. */
+  /* Socketables sit on the item's picture, where its sockets are; without a
+     picture they stay in their own row. The picture may arrive later. */
+  function seatSockets(card, box) {
+    if (!card || !box) return;
+    card.phBox = box;
+    card.phSockets = box.querySelector(".ph-saved-socket-icons");
+    card.querySelector(".ph-saved-figure")?.append(card.phSockets);
+  }
+
+  /* Pictures already found, so a redrawn card is its full height at once. */
+  const foundArt = new Map();
+  function addArt(card, listing) {
+    const head = card.querySelector(".ph-card-head");
+    if (!head) return;
+    const name = listing.rarity === "unique" ? listing.name : listing.type;
+    const known = listing.icon ?? foundArt.get(name);
+    if (known === null) return;
+    /* The room is held while a picture is looked up, so nothing moves when it
+       lands. */
+    const image = el("img", { class: "ph-saved-art", alt: "" });
+    const figure = el("div", { class: "ph-saved-figure" }, image);
+    head.after(figure);
+    const show = (src) => {
+      if (src) { image.src = src; return; }
+      const sockets = figure.querySelector(".ph-saved-socket-icons");
+      if (sockets) card.phBox?.prepend(sockets);
+      figure.remove();
+    };
+    if (known) return show(known);
+    PH.browserAPI.runtime.sendMessage({ type: "GET_ITEM_ART", name })
+      .then((reply) => { foundArt.set(name, reply?.art ?? null); show(reply?.art); })
+      .catch(() => show(null));
+  }
+
+  /* The row's "…", also opened by a right-click anywhere on the item. A shut
+     item shows it; an open one has its buttons below. */
+  function itemMenu(listing, url, openBuild) {
+    const two = listing.location?.version === "2";
+    const on = two && PH.builds.isSame(listing.solvedBuild, openBuild);
+    let wrap;
+    /* A confirmation opens beside the "…", the chosen entry being gone, or
+       beside the item where an open one has no "…" on show. */
+    const at = () => {
+      const dots = wrap.firstElementChild;
+      /* The item's title, not the whole card, which can run past the window. */
+      const by = dots.getClientRects().length ? dots : wrap.closest(".ph-saved-row")?.querySelector(".ph-card-head") ?? dots;
+      return { currentTarget: by, target: by, stopPropagation() {}, preventDefault() {} };
+    };
+    /* What can't be done with this item is grayed, so the menu keeps its shape. */
+    const bookmarkable = Boolean(listing.location?.type && listing.location?.slug);
+    /* A reload needs the search the item came from. */
+    const craftable = two && (PH.craft.eligible(listing) || (PH.craft.needsReload(listing)
+      && Boolean(PH.location.buildUrl(listing.location, listing.league))));
+    wrap = PH.ui.menu([
+      { label: "Search item", disabled: !searchable(listing), onClick: () => PH.find.toggleSaved(listing) },
+      { label: "Copy item", disabled: !listing.itemText, onClick: async () => {
+        try { await navigator.clipboard.writeText(listing.itemText); PH.ui.toast("Item copied."); }
+        catch { PH.ui.toast("Couldn't copy the item.", { error: true }); }
+      } },
+      { label: "Rerun search", disabled: !url,
+        onClick: () => PH.rateLimitOverlay.openLink(url, false, "a.ph-rerun-link", wrap.closest(".ph-saved-row")) },
+      { label: "Add to bookmarks", disabled: !bookmarkable, onClick: () => PH.subfolders.bookmark(listing) },
+      { label: on ? `Remove from ${openBuild.name}` : openBuild ? `Add to ${openBuild.name}` : "Add to the open build",
+        disabled: !(two && openBuild),
+        onClick: (e) => (on
+          ? PH.builds.remove({ ...at(), ctrlKey: e?.ctrlKey, metaKey: e?.metaKey },
+            { kind: "listing", id: listing.id }, openBuild, listing.title || "Untitled item")
+          : PH.builds.assign({ kind: "listing", id: listing.id }, openBuild)) },
+      { label: "Link to a build", disabled: !two, onClick: () => PH.builds.pick("listing", listing.id) },
+      { label: "Save to Solved Exile", disabled: !(two && listing.itemText), onClick: () => PH.builds.sendToSolved(listing.id) },
+      { label: "Open in Craft of Exile", disabled: !craftable, onClick: () => PH.craft.open(at(), listing) },
+      "-",
+      { label: "Delete", danger: true, onClick: async () => { await PH.store.deleteSavedListing(listing.id); PH.panel.refresh(); } },
+    ]);
+    wrap.classList.add("ph-item-menu");
+    return wrap;
+  }
+
+  function listingRow(stored, context) {
+    const listing = asShown(stored);
+    const league = PH.location.openLeague(listing.location ?? {}, listing.league, context);
     const url = listing.location ? PH.location.buildUrl(listing.location, league) : null;
 
-    /* dataset.listingId is what wireGroupDrag's event delegation matches
-       against. draggable: "true" (the actual string, not the boolean —
-       HTML's draggable attribute only means yes when its value is
-       literally "true") makes the whole row itself the drag handle,
-       rather than a separate grip element. */
-    const row = el("div", {
-      class: "ph-saved-row",
-      dataset: { listingId: listing.id },
-      draggable: "true",
-    });
+    /* dataset.listingId is what wireGroupDrag's event delegation matches. */
+    const row = el("div", { class: "ph-saved-row", dataset: { listingId: listing.id } });
     const body = el("div", { class: "ph-saved-body" });
-    if (listing.icon) row.append(el("img", { class: "ph-saved-icon", src: listing.icon, alt: "" }));
+    /* The item's picture, with where the listing came from a hover below it. */
+    const side = el("div", { class: "ph-saved-side" });
+    if (listing.icon) side.append(el("img", { class: "ph-saved-icon", src: listing.icon, alt: "" }));
+    row.append(side);
 
-    /* priceHistory only exists on listings saved (or re-priced via "Search
-       this exact item") since it was added — older ones just have the
-       plain price string from when they were saved, with nothing to
-       compare it against. */
+    /* A listing with no priceHistory has only the plain price string from
+       when it was saved, with nothing to compare it against. */
     const history = listing.priceHistory ?? [];
     const latest = history.at(-1);
     const priceText = latest ? formatPrice(latest) : listing.price;
 
-    const priceBadge = priceText
-      ? el("span", { class: "ph-saved-price", title: "" },
-          listing.priceIcon ? el("img", { class: "ph-saved-price-icon", src: listing.priceIcon, alt: "" }) : null,
-          el("span", { text: priceText })
-        )
-      : null;
+    const priceBadge = latest
+      ? PH.bookmarks.priceTrendUI(history, {
+          badgeClass: "ph-trade-price",
+          formatLatest: formatPrice,
+          formatAmount: formatPrice,
+          historyTitle: "Price history",
+          version: listing.location?.version,
+        }).badge
+      : priceText ? el("span", { class: "ph-trade-price", text: priceText }) : null;
 
-    if (priceBadge && history.length > 1) {
-      /* Same .ph-hover-grid table Bookmarks uses for its own price history
-         — one flat grid (not a wrapper div per row) so time/price/diff
-         columns line up; each entry contributes exactly 3 children (a
-         placeholder <span> when there's no predecessor to diff against). */
-      const cells = history.map((entry, i) => {
-        const prev = i > 0 ? history[i - 1] : null;
-        const diff = prev ? chaosDelta(prev, entry) : null;
-        return [
-          el("span", { class: "ph-hover-time", text: timeAgo(entry.capturedAt) }),
-          el("span", { class: "ph-hover-price", text: formatPrice(entry) }),
-          diff
-            ? el("span", { class: `ph-hover-diff ph-hover-diff-${diff > 0 ? "up" : "down"}`, text: formatChaosDelta(diff, listing.location?.version) })
-            : el("span"),
-        ];
-      }).reverse().flat();
-
-      PH.ui.hoverPopup(priceBadge, [el("div", { class: "ph-hover-grid" }, cells)], { title: "Price history" });
-    }
-
-    body.append(el("div", { class: "ph-saved-head" },
-      el("input", {
-        type: "checkbox",
-        class: "ph-saved-check",
-        title: "Select for Clear selected",
-        checked: selected.has(listing.id),
-        onchange: (e) => toggleSelected(listing.id, e.target.checked),
-      }),
+    const card = listing.itemText && listing.location?.version === "2"
+      ? PH.find.itemCard(PH.find.cardText(listing), { stated: !listing.sourceId?.startsWith("build:"), mods: listing.mods }) : null;
+    const head = el("div", { class: "ph-saved-head" },
       /* title falls back the same way text does — .ph-saved-title's own CSS
          ellipsis-truncates a long one, so this is the only way to read the
          rest without opening the compare view. */
       el("span", {
         class: `ph-saved-title ${listing.rarity ? `ph-rarity-${listing.rarity}` : ""}`.trim(),
         text: listing.title || "Untitled item",
-        title: listing.title || "Untitled item",
+        overflowTitle: listing.title || "Untitled item",
       }),
       priceBadge
-    ));
+    );
+    if (card) {
+      /* The card names the item, so the line above holds only what's about the save. */
+      row.classList.add("ph-saved-carded");
+      head.querySelector(".ph-saved-title").remove();
+    }
+    body.append(head);
 
     /* The weapon class line ("Two Handed Axe", ...) — see itemClassText —
        right under the name, the same position GGG's own popup shows it
        in, not mixed into the property block below (which itemPropertyBlocks
        already excludes it from). null (nothing rendered) for anything
        that isn't a weapon, or a listing saved before properties existed. */
-    const classText = itemClassText(listing);
+    const classText = card ? null : itemClassText(listing);
     if (classText) body.append(el("div", { class: "ph-item-class-line", text: classText }));
 
     /* listedAt (when the trade site says the item was listed) rather than
        savedAt (when you clicked Save Listing) — listings saved before
        listedAt existed fall back to savedAt, the only time they have. */
-    const metaBits = [listing.seller, PH.location.displayLeague(league), timeAgo(listing.listedAt ?? listing.savedAt)].filter(Boolean);
-    body.append(el("div", { class: "ph-saved-meta", text: metaBits.join(" · ") }));
+    const fetched = history.at(-1)?.capturedAt ?? listing.savedAt;
+    const about = [
+      listing.seller ? ["Seller", listing.seller] : null,
+      PH.location.displayLeague(league) ? ["League", PH.location.displayLeague(league)] : null,
+      listing.listedAt ? ["Listed", timeAgo(listing.listedAt)] : null,
+      fetched ? ["Fetched", timeAgo(fetched)] : null,
+    ].filter(Boolean);
+    /* Looks like the buttons, but only shows its details on hover. */
+    const info = el("span", { class: "ph-saved-info", tabindex: "0",
+      "aria-label": about.map((row) => row.join(" ")).join(", ") }, PH.ui.icon("page"));
+    PH.ui.hoverPopup(info, () => [PH.ui.facts(about)]);
+    const facts = about;
+    (card ? head : side).append(info);
 
-    if (listing.unidentified) {
+    if (!card && listing.unidentified) {
       body.append(el("span", { class: "ph-saved-unidentified", text: "Unidentified" }));
     }
 
     /* Same spot the compare modal's own header puts it — right after
        price/Unidentified, before the property blocks — so the card and
        the compare modal read consistently. */
-    if (listing.corrupted) {
-      body.append(el("div", { class: "ph-saved-corrupted", text: "Corrupted" }));
-    }
 
     /* Item Level/Requires Level, Quality/defenses, and Base Percentile
        (see itemPropertyBlocks) — each its own small-divided group, then
@@ -3616,64 +3332,148 @@ PH.saved = (() => {
        (verified 2026-08 against a real popup's outerHTML), rather than
        everything just run together in one plain list the way this used
        to render. */
-    const propertyBlocks = itemPropertyBlocks(listing);
+    const propertyBlocks = card ? [] : itemPropertyBlocks(listing);
     body.append(...propertyBlocks);
+    const runes = card ? null : runeLines(listing);
+    if (runes) body.append(runes);
     /* Enchant mods already rendered as their own group inside
        itemPropertyBlocks above (see enchantEntries) — excluded here so
        they don't also show up a second time in the regular mods list. */
-    const displayMods = excludeEnchantMods(listing.mods);
-    if (displayMods.length) {
+    const displayMods = excludeEnchantMods(listing.mods).filter((mod) => !isRune(mod));
+    if (card) {
+      body.append(card);
+      addArt(card, listing);
+    }
+    else if (displayMods.length) {
       /* Shown for an unidentified listing too — its mods are just
          whatever implicit(s) it has, which are genuinely visible on the
          real item even unidentified (only explicit/rolled affixes are
-         hidden). Listings saved before "Search this exact item" needed a
-         stat's own id still just have a plain string per mod, not
+         hidden). Older listings have a plain string per mod, not
          { id, text, value }. */
-      if (propertyBlocks.length) body.append(el("hr", { class: "ph-item-divider" }));
+      if (propertyBlocks.length || runes) body.append(el("hr", { class: "ph-item-divider" }));
       body.append(itemModsBlock(displayMods));
     }
+    if (!card && listing.corrupted) body.append(el("div", { class: "ph-card-line ph-detail-state", text: "Corrupted" }));
 
-    if (listing.noResultsFound) {
-      body.append(confirmRow("It looks like the item is no longer available.\nWould you like to remove it?", {
-        confirmLabel: "Remove",
-        onConfirm: async () => {
-          await PH.store.deleteSavedListing(listing.id);
-          PH.panel.refresh();
-        },
-        onCancel: async () => {
-          await PH.store.setListingNoResults(listing.id, false);
-          PH.panel.refresh();
-        },
-      }));
-    } else {
-      /* Icon-only, single row — four full-width labeled buttons stacked
-         vertically (the original design) ate a quarter of the card's own
-         height each, per a direct complaint; tooltips (title/aria-label
-         on every one) carry the same explanation the labels used to,
-         just on hover instead of always on screen. */
-      body.append(el("div", { class: "ph-toolbar ph-toolbar-icons" },
-        url
-          ? el("a", {
-              class: "ph-icon-btn", href: url, target: "_blank", rel: "noopener",
-              title: "Rerun this search", "aria-label": "Rerun this search",
-            }, PH.ui.icon("refresh"))
-          : null,
-        PH.ui.iconButton(PH.ui.icon("search"), {
-          title: "Search the trade site directly for this item's name and rolled mods\nGGG rate-limits this strictly, so repeated clicks in quick succession will get refused or blocked",
-          onClick: () => rebuildSearch(listing),
-        }),
-        bookmarkButton(listing, context.folders, { iconOnly: true }),
-        PH.ui.iconButton(PH.ui.icon("trash"), {
-          class: "ph-icon-btn-danger",
-          title: "Remove this saved listing",
-          onClick: async () => { await PH.store.deleteSavedListing(listing.id); PH.panel.refresh(); },
-        })
-      ));
+    const sockets = socketRow(listing, context);
+    if (sockets) body.append(sockets);
+    seatSockets(body.querySelector(".ph-card"), sockets);
+
+    /* Icons only, in one row across the card; each says what it does on hover.
+       An item on the build has none: its search and crafting sit in its title,
+       and it can't be taken off the build from its card. */
+    if (!(context.onBuild && card)) row.append(el("div", { class: "ph-toolbar ph-toolbar-icons ph-saved-tools" },
+      url
+        ? el("a", {
+            class: "ph-icon-btn ph-rerun-link", href: url,
+            title: "Open the search this was saved from", "aria-label": "Open the search this was saved from",
+          }, PH.ui.icon("refresh"))
+        /* Greyed rather than gone, so the row is the same on every item. */
+        : el("button", { type: "button", class: "ph-icon-btn ph-rerun-link", disabled: true,
+            title: "No saved search for this item", "aria-label": "No saved search for this item" },
+          PH.ui.icon("refresh")),
+      searchable(listing)
+        ? button("Search item", { class: "ph-btn ph-search-trade", onClick: () => PH.find.toggleSaved(listing) })
+        : null,
+      bookmarkButton(listing, { iconOnly: true }),
+      listing.location?.version === "2" ? openBuildButton(listing, context.openBuild) : null,
+      listing.location?.version === "2" ? solvedButton(listing) : null,
+      listing.location?.version === "2"
+        ? PH.ui.iconButton(PH.ui.icon("link"), {
+            title: listing.solvedBuild ? `Linked to ${listing.solvedBuild.name}. Click to change.` : "Link to a build",
+            onClick: () => PH.builds.pick("listing", listing.id),
+          })
+        : null,
+      PH.craft.button(listing, "ph-icon-btn"),
+      PH.ui.iconButton(PH.ui.icon("trash"), {
+        class: "ph-icon-btn-danger",
+        title: "Delete",
+        onClick: async () => { await PH.store.deleteSavedListing(listing.id); PH.panel.refresh(); },
+      })
+    ));
+    const tools = row.querySelector(":scope > .ph-saved-tools");
+    if (tools) sweep(tools);
+
+    if (listing.solvedBuild) {
+      body.append(el("div", { class: "ph-saved-meta", text: `Build: ${listing.solvedBuild.name}` }));
     }
 
-    row.append(body);
+    /* A click on the item selects it, and another lets it go. */
+    row.classList.toggle("ph-saved-picked", selected.has(listing.id));
+    const onItem = (e) => !e.target.closest(
+      "button, input, a, .ph-saved-fold, .ph-saved-socketed, .ph-find-keep, .ph-find-price, .ph-trade-price, .ph-menu");
+    row.addEventListener("click", (e) => { if (onItem(e)) pick(listing.id, row); });
+
+    const bar = card ? card.querySelector(".ph-card-head") : head;
+    /* Scrolling folds and reopens without changing what was chosen. */
+    row.phSetOpen = (open, quiet) => {
+      row.classList.toggle("ph-saved-shut", !open);
+      if (!open) row.querySelector(".ph-saved-socketed")?.phClose?.();
+      if (!quiet) setShut([listing.id], !open);
+    };
+    row.classList.toggle("ph-saved-shut", shutItems().has(listing.id));
+    bar?.classList.add("ph-saved-fold");
+    bar?.append(itemMenu(listing, url, context.openBuild));
+    bar?.addEventListener("click", (e) => {
+      if (e.target.closest("button, input, a, .ph-find-keep, .ph-find-price, .ph-trade-price")) return;
+      const from = row.getBoundingClientRect().height;
+      const shutNow = row.classList.toggle("ph-saved-shut");
+      PH.unfold.grow(row, from);
+      if (shutNow) row.querySelector(".ph-saved-socketed")?.phClose?.();
+      setShut([listing.id], shutNow);
+      /* Every folder the item is in says what its button would now do. */
+      for (let box = row.parentElement; box; box = box.parentElement) {
+        const fold = box.querySelector(":scope > :is(.ph-folder-head, .ph-saved-group-head) .ph-saved-group-fold");
+        if (fold) labelFold(fold, fold.ids);
+      }
+    });
+
+    if (listing.itemText && listing.location?.version === "2") PH.find.showSaved(listing, "", context, row);
+
+    /* Before the button row, which takes a line of its own. */
+    side.after(body);
+    if (card) {
+      side.remove();
+      const about = head.querySelector(".ph-saved-info");
+      about.className = "ph-find-keep";
+      const top = card.querySelector(".ph-card-head");
+      if (top) {
+        /* The name in one piece, so a shut card can run it on a single line;
+           hovering it then says what the page icon did. */
+        const name = el("div", { class: "ph-card-name" }, ...top.querySelectorAll(":scope > div:not([class])"));
+        top.prepend(name);
+        /* A shut item shows its art. The place is held where there is none, so
+           the names stay in line. */
+        const slot = el("span", { class: "ph-row-art" });
+        name.before(slot);
+        /* The picture the open item shows, which may still be being looked up. */
+        const art = card.querySelector(".ph-saved-art");
+        const copy = () => slot.replaceChildren(el("img", { src: art.getAttribute("src"), alt: "" }));
+        if (art?.getAttribute("src")) copy();
+        else art?.addEventListener("load", copy, { once: true });
+        PH.ui.hoverPopup(name, () => (row.classList.contains("ph-saved-shut") && !document.querySelector("#ph-panel .ph-menu-open")
+          ? [PH.ui.facts(facts)] : []));
+      }
+      top?.append(about);
+      if (context.onBuild && top) {
+        const trade = PH.ui.iconButton(PH.ui.icon("impact"), {
+          title: `Trade search for ${listing.name || listing.title || "this item"}`,
+          class: "ph-find-open ph-find-second",
+          onClick: () => PH.find.toggleSaved(listing),
+        });
+        trade.disabled = !searchable(listing);
+        /* Lit while its search is showing, as a slot's is. */
+        trade.setAttribute("aria-expanded", String(PH.find.savedOpen(listing) && PH.find.showing()));
+        top.classList.add("ph-card-tooled");
+        top.append(...[trade, PH.craft.button(listing, "ph-find-craft ph-find-third")].filter(Boolean));
+      }
+      if (priceBadge) {
+        card.querySelector(".ph-card-head")?.append(el("div", { class: "ph-find-price" }, priceBadge));
+      }
+      head.remove();
+    }
     return row;
   }
 
-  return { render, enhanceRows, syncSaveButtons, initPriceCapture, capturePendingPrice };
+  return { isCorrupted, openOnly, render, foldButton, labelFold, addArt, socketRow, seatSockets, bookmarkButton, sweep, enhanceRows, syncSaveButtons, savingTo, joinBuild, hungItems, totalHistory, buildItems, resetTotal, forgetTotal, clearPrices };
 })();
